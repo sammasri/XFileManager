@@ -26,6 +26,18 @@ VERIFIED_METHODS = ("checksum", "size", "metadata_only", "skipped")
 NATIVE_GOOGLE_MIME_PREFIX = "application/vnd.google-apps."
 FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
 SHORTCUT_MIME_TYPE = "application/vnd.google-apps.shortcut"
+GOOGLE_WORKSPACE_DOC_MIMES = {
+    "application/vnd.google-apps.document": "document",
+    "application/vnd.google-apps.spreadsheet": "spreadsheet",
+    "application/vnd.google-apps.presentation": "presentation",
+}
+
+
+def classify_google_doc(mime_type: Optional[str]) -> Optional[str]:
+    """Return 'document', 'spreadsheet', 'presentation', 'other_native', or None."""
+    if not is_native_google_doc(mime_type):
+        return None
+    return GOOGLE_WORKSPACE_DOC_MIMES.get(mime_type or "", "other_native")
 
 
 def utc_now() -> str:
@@ -214,6 +226,9 @@ class MigrationStateDB:
                     status TEXT NOT NULL CHECK (
                         status IN ('PENDING', 'COPIED', 'VERIFIED', 'COPIED_UNVERIFIED', 'FAILED', 'MANUAL_REVIEW')
                     ),
+                    permissions_json TEXT,
+                    permissions_status TEXT NOT NULL DEFAULT 'NONE',
+                    permissions_error TEXT,
                     error_message TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -237,6 +252,9 @@ class MigrationStateDB:
             self._ensure_column(conn, "items", "dest_md5", "TEXT")
             self._ensure_column(conn, "items", "verified_method", "TEXT")
             self._ensure_column(conn, "items", "is_native_doc", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "items", "permissions_json", "TEXT")
+            self._ensure_column(conn, "items", "permissions_status", "TEXT NOT NULL DEFAULT 'NONE'")
+            self._ensure_column(conn, "items", "permissions_error", "TEXT")
             self._ensure_column(conn, "items", "error_message", "TEXT")
 
     def create_job(
@@ -401,15 +419,23 @@ class MigrationStateDB:
                 is_native = int(
                     item.get("is_native_doc", is_native_google_doc(mime_type))
                 )
+                perms = item.get("permissions")
+                perms_str = (
+                    json.dumps(perms, ensure_ascii=False)
+                    if perms is not None
+                    else item.get("permissions_json")
+                )
+                perms_status = item.get("permissions_status") or ("PENDING" if perms else "NONE")
                 cur = conn.execute(
                     """
                     INSERT INTO items (
                         batch_id, relative_path, name, mime_type, is_native_doc,
                         source_id, source_parent_id, dest_id, dest_parent_id,
                         size, source_md5, dest_md5, verified_method, status,
+                        permissions_json, permissions_status, permissions_error,
                         error_message, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         batch_id,
@@ -426,6 +452,9 @@ class MigrationStateDB:
                         item.get("dest_md5"),
                         verified_method,
                         status,
+                        perms_str,
+                        perms_status,
+                        item.get("permissions_error"),
                         item.get("error_message"),
                         now,
                         now,
@@ -433,6 +462,15 @@ class MigrationStateDB:
                 )
                 inserted_ids.append(int(cur.lastrowid))
         return inserted_ids
+
+    def _hydrate_item(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        raw_perms = d.get("permissions_json")
+        try:
+            d["permissions"] = json.loads(raw_perms) if raw_perms else []
+        except json.JSONDecodeError:
+            d["permissions"] = []
+        return d
 
     def get_batch_items(
         self, batch_id: int, statuses: Optional[Iterable[str]] = None
@@ -450,7 +488,7 @@ class MigrationStateDB:
                     "SELECT * FROM items WHERE batch_id = ? ORDER BY id ASC",
                     (batch_id,),
                 ).fetchall()
-            return [dict(r) for r in rows]
+            return [self._hydrate_item(r) for r in rows]
 
     def get_unverified_items(self, batch_id: Optional[int] = None) -> list[dict[str, Any]]:
         """Return items with status = 'COPIED_UNVERIFIED' (optionally scoped to a batch)."""
@@ -464,7 +502,7 @@ class MigrationStateDB:
                 rows = conn.execute(
                     "SELECT * FROM items WHERE status = 'COPIED_UNVERIFIED' ORDER BY batch_id ASC, id ASC"
                 ).fetchall()
-            return [dict(r) for r in rows]
+            return [self._hydrate_item(r) for r in rows]
 
     def update_item_result(
         self,
@@ -475,6 +513,9 @@ class MigrationStateDB:
         dest_md5: Optional[str] = None,
         source_md5: Optional[str] = None,
         verified_method: Optional[str] = None,
+        permissions_status: Optional[str] = None,
+        permissions_error: Optional[str] = None,
+        clear_permissions_error: bool = False,
         error_message: Optional[str] = None,
         clear_error: bool = False,
     ) -> None:
@@ -502,6 +543,14 @@ class MigrationStateDB:
         if verified_method is not None:
             updates.append("verified_method = ?")
             params.append(verified_method)
+        if permissions_status is not None:
+            updates.append("permissions_status = ?")
+            params.append(permissions_status)
+        if clear_permissions_error:
+            updates.append("permissions_error = NULL")
+        elif permissions_error is not None:
+            updates.append("permissions_error = ?")
+            params.append(permissions_error)
         if clear_error:
             updates.append("error_message = NULL")
         elif error_message is not None:
@@ -530,27 +579,28 @@ class MigrationStateDB:
         if not batch:
             return False, f"Batch {batch_id} not found."
         counts = self.get_batch_status_counts(batch_id)
-        total = sum(counts.values())
-        if total == 0:
-            return True, "Empty batch."
+        manual_review = counts.get("MANUAL_REVIEW", 0)
+        total_copyable = sum(counts.values()) - manual_review
+        if total_copyable == 0:
+            return True, f"No copyable items (manual_review={manual_review})."
 
         verify_mode = batch["verify_mode"]
         if verify_mode in ("checksum", "size"):
             verified = counts.get("VERIFIED", 0)
-            if verified == total:
-                return True, f"All {total} items VERIFIED under {verify_mode}."
+            if verified == total_copyable:
+                return True, f"All {total_copyable} copyable items VERIFIED under {verify_mode} (manual_review={manual_review})."
             return (
                 False,
-                f"Batch {batch_id} ({verify_mode}) blocked: {verified}/{total} VERIFIED; counts={counts}",
+                f"Batch {batch_id} ({verify_mode}) blocked: {verified}/{total_copyable} VERIFIED; counts={counts}",
             )
 
         # verify_mode == 'none'
         acceptable = counts.get("COPIED_UNVERIFIED", 0) + counts.get("VERIFIED", 0)
-        if acceptable == total:
-            return True, f"All {total} items COPIED_UNVERIFIED under none."
+        if acceptable == total_copyable:
+            return True, f"All {total_copyable} copyable items COPIED_UNVERIFIED under none (manual_review={manual_review})."
         return (
             False,
-            f"Batch {batch_id} (none) blocked: {acceptable}/{total} COPIED_UNVERIFIED; counts={counts}",
+            f"Batch {batch_id} (none) blocked: {acceptable}/{total_copyable} COPIED_UNVERIFIED; counts={counts}",
         )
 
     def finalize_batch_if_ready(self, batch_id: int) -> bool:
@@ -596,7 +646,7 @@ class MigrationStateDB:
                 if batch_ids:
                     placeholders = ",".join("?" for _ in batch_ids)
                     items = [
-                        dict(r)
+                        self._hydrate_item(r)
                         for r in conn.execute(
                             f"SELECT * FROM items WHERE batch_id IN ({placeholders}) ORDER BY id ASC",
                             batch_ids,
@@ -616,7 +666,7 @@ class MigrationStateDB:
                     ).fetchall()
                 ]
                 items = [
-                    dict(r)
+                    self._hydrate_item(r)
                     for r in conn.execute("SELECT * FROM items ORDER BY id ASC").fetchall()
                 ]
 
@@ -712,15 +762,23 @@ class MigrationStateDB:
                 mapped_bid = batch_id_map.get(item["batch_id"])
                 if mapped_bid is None:
                     continue
+                perms = item.get("permissions")
+                perms_str = (
+                    json.dumps(perms, ensure_ascii=False)
+                    if perms is not None
+                    else item.get("permissions_json")
+                )
+                perms_status = item.get("permissions_status") or ("PENDING" if perms else "NONE")
                 conn.execute(
                     """
                     INSERT INTO items (
                         batch_id, relative_path, name, mime_type, is_native_doc,
                         source_id, source_parent_id, dest_id, dest_parent_id,
                         size, source_md5, dest_md5, verified_method, status,
+                        permissions_json, permissions_status, permissions_error,
                         error_message, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         mapped_bid,
@@ -737,6 +795,9 @@ class MigrationStateDB:
                         item.get("dest_md5"),
                         item.get("verified_method"),
                         item.get("status", "PENDING"),
+                        perms_str,
+                        perms_status,
+                        item.get("permissions_error"),
                         item.get("error_message"),
                         item.get("created_at") or utc_now(),
                         item.get("updated_at") or utc_now(),

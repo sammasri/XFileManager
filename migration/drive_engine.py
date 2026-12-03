@@ -117,16 +117,19 @@ class DriveAPIClient:
             .execute()
         )
 
-    def list_folder(self, folder_id: str) -> list[dict[str, Any]]:
+    def list_folder(self, folder_id: str, include_permissions: bool = False) -> list[dict[str, Any]]:
         results: list[dict[str, Any]] = []
         page_token: Optional[str] = None
         query = f"'{folder_id}' in parents and trashed = false"
+        extra_fields = ",shared,capabilities/canCopy"
+        if include_permissions:
+            extra_fields += ",permissions(id,type,role,emailAddress,domain,allowFileDiscovery,deleted)"
         while True:
             resp = (
                 self.service.files()
                 .list(
                     q=query,
-                    fields=f"nextPageToken,files({DRIVE_METADATA_FIELDS})",
+                    fields=f"nextPageToken,files({DRIVE_METADATA_FIELDS}{extra_fields})",
                     pageSize=1000,
                     pageToken=page_token,
                     supportsAllDrives=True,
@@ -139,6 +142,43 @@ class DriveAPIClient:
             if not page_token:
                 break
         return results
+
+    def list_permissions(self, file_id: str) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        page_token: Optional[str] = None
+        while True:
+            resp = (
+                self.service.permissions()
+                .list(
+                    fileId=file_id,
+                    fields="nextPageToken,permissions(id,type,role,emailAddress,domain,allowFileDiscovery,deleted)",
+                    pageSize=100,
+                    pageToken=page_token,
+                    supportsAllDrives=True,
+                )
+                .execute()
+            )
+            results.extend(resp.get("permissions", []))
+            page_token = resp.get("nextPageToken")
+            if not page_token:
+                break
+        return results
+
+    def create_permission(
+        self,
+        file_id: str,
+        perm_body: dict[str, Any],
+        send_notification_email: bool = False,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "fileId": file_id,
+            "body": perm_body,
+            "fields": "id,type,role,emailAddress,domain",
+            "supportsAllDrives": True,
+        }
+        if perm_body.get("type") in ("user", "group"):
+            kwargs["sendNotificationEmail"] = bool(send_notification_email)
+        return self.service.permissions().create(**kwargs).execute()
 
     def ensure_folder(self, parent_id: str, name: str) -> str:
         cache_key = (parent_id, name)
@@ -219,16 +259,122 @@ class DriveAPIClient:
         )
 
 
+def extract_shareable_permissions(raw_permissions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """
+    Normalize source Drive permissions for replication on copied files.
+    Skips deleted permissions and 'owner' (Shared Drives do not allow file-level owner creation).
+    """
+    normalized: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for p in raw_permissions or []:
+        if p.get("deleted"):
+            continue
+        role = p.get("role")
+        ptype = p.get("type")
+        if not role or not ptype or role == "owner":
+            continue
+        if role in ("organizer", "fileOrganizer"):
+            role = "writer"
+        if role not in ("reader", "commenter", "writer"):
+            continue
+
+        if ptype in ("user", "group"):
+            email = (p.get("emailAddress") or "").strip()
+            if not email:
+                continue
+            key = (ptype, email.lower(), role)
+            if key in seen:
+                continue
+            seen.add(key)
+            normalized.append({"type": ptype, "role": role, "emailAddress": email})
+        elif ptype == "domain":
+            domain = (p.get("domain") or "").strip()
+            if not domain:
+                continue
+            key = (ptype, domain.lower(), role)
+            if key in seen:
+                continue
+            seen.add(key)
+            entry = {"type": "domain", "role": role, "domain": domain}
+            if "allowFileDiscovery" in p:
+                entry["allowFileDiscovery"] = bool(p["allowFileDiscovery"])
+            normalized.append(entry)
+        elif ptype == "anyone":
+            key = ("anyone", "", role)
+            if key in seen:
+                continue
+            seen.add(key)
+            entry = {"type": "anyone", "role": role}
+            if "allowFileDiscovery" in p:
+                entry["allowFileDiscovery"] = bool(p["allowFileDiscovery"])
+            normalized.append(entry)
+    return normalized
+
+
+def apply_item_permissions(
+    drive_client: DriveAPIClient,
+    item: dict[str, Any],
+    dest_id: str,
+    notify_shared_users: bool = False,
+) -> tuple[str, Optional[str]]:
+    """
+    Replicate captured source sharing permissions onto dest_id.
+    Returns (permissions_status, permissions_error).
+    """
+    perms = item.get("permissions") or []
+    if not perms:
+        return "NONE", None
+
+    existing_keys: set[tuple[str, str]] = set()
+    try:
+        for ep in drive_client.list_permissions(dest_id):
+            ptype = ep.get("type") or ""
+            ident = (ep.get("emailAddress") or ep.get("domain") or "").lower()
+            existing_keys.add((ptype, ident))
+    except Exception:
+        pass
+
+    errors: list[str] = []
+    applied = 0
+    for p in perms:
+        ptype = p.get("type") or ""
+        ident = (p.get("emailAddress") or p.get("domain") or "").lower()
+        if (ptype, ident) in existing_keys:
+            applied += 1
+            continue
+        try:
+            drive_client.create_permission(
+                dest_id, p, send_notification_email=notify_shared_users
+            )
+            applied += 1
+            existing_keys.add((ptype, ident))
+        except Exception as exc:
+            errors.append(f"{ptype}:{ident or 'anyone'} -> {exc}")
+
+    if not errors:
+        return "APPLIED", None
+    if applied > 0:
+        return "PARTIAL", "; ".join(errors)
+    return "FAILED", "; ".join(errors)
+
+
 def crawl_drive_source(
     drive_client: DriveAPIClient,
     root_folder_id: str,
     verify_mode: str,
+    preserve_sharing: bool = True,
 ) -> list[dict[str, Any]]:
-    """Recursively crawl a Google Drive / Shared Drive folder into item descriptors."""
+    """
+    Recursively crawl a Google Drive / Shared Drive folder into item descriptors.
+    Prepares native Google Docs/Sheets/Slides and optionally captures sharing permissions.
+    """
     discovered: list[dict[str, Any]] = []
 
     def _walk(folder_id: str, rel_prefix: str) -> None:
-        entries = drive_client.list_folder(folder_id)
+        try:
+            entries = drive_client.list_folder(folder_id, include_permissions=preserve_sharing)
+        except TypeError:
+            entries = drive_client.list_folder(folder_id)
         entries.sort(key=lambda e: (e.get("mimeType") != FOLDER_MIME_TYPE, e.get("name", "")))
         for entry in entries:
             name = entry["name"]
@@ -250,12 +396,16 @@ def crawl_drive_source(
                         "source_parent_id": folder_id,
                         "size": None,
                         "source_md5": None,
+                        "permissions": [],
+                        "permissions_status": "NONE",
                         "status": "MANUAL_REVIEW",
                         "error_message": "Drive shortcut requires manual review.",
                     }
                 )
                 continue
 
+            caps = entry.get("capabilities") or {}
+            can_copy = caps.get("canCopy", True)
             is_native = is_native_google_doc(mime_type)
             size_val = int(entry["size"]) if entry.get("size") is not None else None
             # Under checksum, record source_md5 for binary files; under size/none, skip requirement
@@ -264,6 +414,19 @@ def crawl_drive_source(
                 if (verify_mode == "checksum" and not is_native)
                 else None
             )
+
+            captured_perms: list[dict[str, Any]] = []
+            if preserve_sharing:
+                raw_perms = entry.get("permissions")
+                if raw_perms is None and entry.get("shared"):
+                    try:
+                        raw_perms = drive_client.list_permissions(entry["id"])
+                    except Exception:
+                        raw_perms = []
+                captured_perms = extract_shareable_permissions(raw_perms or [])
+
+            item_status = "PENDING" if can_copy else "MANUAL_REVIEW"
+            err_msg = None if can_copy else "Source item has capabilities.canCopy=False."
             discovered.append(
                 {
                     "relative_path": rel_path,
@@ -274,7 +437,10 @@ def crawl_drive_source(
                     "source_parent_id": folder_id,
                     "size": size_val,
                     "source_md5": source_md5,
-                    "status": "PENDING",
+                    "permissions": captured_perms,
+                    "permissions_status": "PENDING" if captured_perms else "NONE",
+                    "status": item_status,
+                    "error_message": err_msg,
                 }
             )
 
@@ -344,6 +510,8 @@ def run_drive_batch(
     dest_root_id: str,
     verify_mode: Optional[str] = None,
     strict_post_batch: bool = False,
+    preserve_sharing: bool = True,
+    notify_shared_users: bool = False,
     resume_dedup: bool = True,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -372,11 +540,35 @@ def run_drive_batch(
     copied_count = 0
     deduped_count = 0
     failed_count = 0
+    permissions_applied = 0
+    permissions_failed = 0
 
     for item in items:
-        if item["status"] in ("VERIFIED", "MANUAL_REVIEW"):
+        if item["status"] == "MANUAL_REVIEW":
             continue
-        if item["status"] == "COPIED_UNVERIFIED" and active_mode == "none":
+        if item["status"] == "VERIFIED" or (item["status"] == "COPIED_UNVERIFIED" and active_mode == "none"):
+            # Even if copy finished earlier, apply pending sharing permissions if requested
+            if (
+                not dry_run
+                and preserve_sharing
+                and item.get("dest_id")
+                and item.get("permissions")
+                and item.get("permissions_status") != "APPLIED"
+            ):
+                p_status, p_err = apply_item_permissions(
+                    drive_client, item, item["dest_id"], notify_shared_users=notify_shared_users
+                )
+                if p_status == "APPLIED":
+                    permissions_applied += 1
+                elif p_status in ("PARTIAL", "FAILED"):
+                    permissions_failed += 1
+                db.update_item_result(
+                    item["id"],
+                    status=item["status"],
+                    permissions_status=p_status,
+                    permissions_error=p_err,
+                    clear_permissions_error=(p_err is None),
+                )
             continue
 
         rel_path = item["relative_path"]
@@ -397,13 +589,33 @@ def run_drive_batch(
             if match is not None:
                 entry, res = match
                 deduped_count += 1
+                matched_dest_id = entry.get("id")
+                p_status = item.get("permissions_status")
+                p_err = None
+                if (
+                    not dry_run
+                    and preserve_sharing
+                    and matched_dest_id
+                    and item.get("permissions")
+                    and p_status != "APPLIED"
+                ):
+                    p_status, p_err = apply_item_permissions(
+                        drive_client, item, matched_dest_id, notify_shared_users=notify_shared_users
+                    )
+                    if p_status == "APPLIED":
+                        permissions_applied += 1
+                    elif p_status in ("PARTIAL", "FAILED"):
+                        permissions_failed += 1
                 db.update_item_result(
                     item["id"],
                     status=res.status,
-                    dest_id=entry.get("id"),
+                    dest_id=matched_dest_id,
                     dest_parent_id=dest_parent_id,
                     dest_md5=res.dest_md5,
                     verified_method=res.verified_method,
+                    permissions_status=p_status,
+                    permissions_error=p_err,
+                    clear_permissions_error=(p_err is None),
                     clear_error=True,
                 )
                 continue
@@ -428,6 +640,17 @@ def run_drive_batch(
                 )
 
             dest_id = resp.get("id")
+            p_status = None
+            p_err = None
+            if preserve_sharing and dest_id and item.get("permissions"):
+                p_status, p_err = apply_item_permissions(
+                    drive_client, item, dest_id, notify_shared_users=notify_shared_users
+                )
+                if p_status == "APPLIED":
+                    permissions_applied += 1
+                elif p_status in ("PARTIAL", "FAILED"):
+                    permissions_failed += 1
+
             if active_mode == "none":
                 copied_count += 1
                 db.update_item_result(
@@ -437,6 +660,9 @@ def run_drive_batch(
                     dest_parent_id=dest_parent_id,
                     dest_md5=resp.get("md5Checksum"),
                     verified_method="skipped",
+                    permissions_status=p_status,
+                    permissions_error=p_err,
+                    clear_permissions_error=(p_err is None),
                     clear_error=True,
                 )
             elif strict_post_batch:
@@ -447,6 +673,9 @@ def run_drive_batch(
                     dest_id=dest_id,
                     dest_parent_id=dest_parent_id,
                     dest_md5=resp.get("md5Checksum"),
+                    permissions_status=p_status,
+                    permissions_error=p_err,
+                    clear_permissions_error=(p_err is None),
                     clear_error=True,
                 )
             else:
@@ -466,6 +695,9 @@ def run_drive_batch(
                         dest_parent_id=dest_parent_id,
                         dest_md5=res.dest_md5,
                         verified_method=res.verified_method,
+                        permissions_status=p_status,
+                        permissions_error=p_err,
+                        clear_permissions_error=(p_err is None),
                         clear_error=True,
                     )
                 else:
@@ -477,6 +709,9 @@ def run_drive_batch(
                         dest_parent_id=dest_parent_id,
                         dest_md5=res.dest_md5,
                         verified_method=res.verified_method,
+                        permissions_status=p_status,
+                        permissions_error=p_err,
+                        clear_permissions_error=(p_err is None),
                         error_message=res.reason,
                     )
         except Exception as exc:
@@ -507,6 +742,8 @@ def run_drive_batch(
             "copied": copied_count,
             "deduped": deduped_count,
             "failed": failed_count,
+            "permissions_applied": permissions_applied,
+            "permissions_failed": permissions_failed,
             "batch_done": batch_done,
         }
 
@@ -525,6 +762,8 @@ def run_drive_batch(
             "copied": copied_count,
             "deduped": deduped_count,
             "failed": failed_count,
+            "permissions_applied": permissions_applied,
+            "permissions_failed": permissions_failed,
             "verification": verify_res,
             "batch_done": verify_res["batch_done"],
         }
@@ -537,5 +776,7 @@ def run_drive_batch(
         "copied": copied_count,
         "deduped": deduped_count,
         "failed": failed_count,
+        "permissions_applied": permissions_applied,
+        "permissions_failed": permissions_failed,
         "batch_done": batch_done,
     }

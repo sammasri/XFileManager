@@ -23,6 +23,7 @@ try:
     from .state_db import (
         MigrationStateDB,
         VERIFY_MODES,
+        classify_google_doc,
         resolve_verify_mode,
         split_items_into_batches,
     )
@@ -43,6 +44,7 @@ except ImportError:
     from state_db import (
         MigrationStateDB,
         VERIFY_MODES,
+        classify_google_doc,
         resolve_verify_mode,
         split_items_into_batches,
     )
@@ -66,6 +68,55 @@ def chunk_items(items: list[dict[str, Any]], batch_size: int) -> list[list[dict[
     return [items[i : i + batch_size] for i in range(0, len(items), batch_size)]
 
 
+def summarize_plan_items(
+    items: list[dict[str, Any]], engine: str, preserve_sharing: bool
+) -> dict[str, Any]:
+    """Summarize native Google Docs/Sheets/Slides, binary files, shared items, and warnings during Plan."""
+    breakdown = {
+        "documents": 0,
+        "spreadsheets": 0,
+        "presentations": 0,
+        "other_native": 0,
+        "binary_files": 0,
+        "manual_review": 0,
+        "shared_items": 0,
+    }
+    for it in items:
+        if it.get("status") == "MANUAL_REVIEW":
+            breakdown["manual_review"] += 1
+        if it.get("permissions"):
+            breakdown["shared_items"] += 1
+        kind = classify_google_doc(it.get("mime_type"))
+        if kind == "document":
+            breakdown["documents"] += 1
+        elif kind == "spreadsheet":
+            breakdown["spreadsheets"] += 1
+        elif kind == "presentation":
+            breakdown["presentations"] += 1
+        elif kind == "other_native":
+            breakdown["other_native"] += 1
+        else:
+            breakdown["binary_files"] += 1
+
+    warnings: list[str] = []
+    native_total = (
+        breakdown["documents"]
+        + breakdown["spreadsheets"]
+        + breakdown["presentations"]
+        + breakdown["other_native"]
+    )
+    if engine == "rclone":
+        if native_total > 0:
+            warnings.append(
+                f"Found {native_total} native Google Docs/Sheets/Slides. rclone exports them to Office formats rather than copying native Google Workspace files; use drive_api to preserve native format."
+            )
+        if preserve_sharing:
+            warnings.append(
+                "rclone does not replicate Google Drive email sharing permissions; use drive_api with --preserve-sharing to copy shares."
+            )
+    return {"breakdown": breakdown, "warnings": warnings}
+
+
 def plan_migration(
     source: str,
     dest: str,
@@ -77,12 +128,14 @@ def plan_migration(
     auto_split: bool = True,
     strict_post_batch: bool = False,
     drive_server_side: bool = True,
+    preserve_sharing: bool = True,
+    notify_shared_users: bool = False,
     credentials_file: Optional[str] = None,
     rclone_config: Optional[str] = None,
     drive_client: Optional[DriveAPIClient] = None,
     rclone_runner: Optional[RcloneRunner] = None,
 ) -> dict[str, Any]:
-    """Crawl source and create a planned job and batches in SQLite."""
+    """Crawl source, prepare Google Docs/Sheets/Slides + sharing permissions, and create planned batches."""
     resolved_engine = detect_engine(source, dest, engine)
     is_local = os.path.exists(source) and not is_remote_path(source)
     resolved_mode = resolve_verify_mode(verify_mode, is_local_source=is_local)
@@ -93,13 +146,17 @@ def plan_migration(
         if is_local:
             items = crawl_local_source(source, verify_mode=resolved_mode)
         else:
-            items = crawl_drive_source(client, source, verify_mode=resolved_mode)
+            items = crawl_drive_source(
+                client, source, verify_mode=resolved_mode, preserve_sharing=preserve_sharing
+            )
     else:
         runner = rclone_runner or RcloneRunner(rclone_config=rclone_config)
         if is_local:
             items = crawl_local_source(source, verify_mode=resolved_mode)
         else:
             items = crawl_rclone_source(runner, source, verify_mode=resolved_mode)
+
+    prep = summarize_plan_items(items, resolved_engine, preserve_sharing)
 
     job_options = {
         "verify_mode": resolved_mode,
@@ -108,6 +165,8 @@ def plan_migration(
         "auto_split": bool(auto_split),
         "strict_post_batch": bool(strict_post_batch),
         "drive_server_side": bool(drive_server_side),
+        "preserve_sharing": bool(preserve_sharing),
+        "notify_shared_users": bool(notify_shared_users),
     }
     job_id = db.create_job(
         source_root=source,
@@ -144,7 +203,9 @@ def plan_migration(
         "verify_mode": resolved_mode,
         "auto_split": bool(auto_split),
         "batch_size_limit": batch_size_limit,
+        "preserve_sharing": bool(preserve_sharing),
         "total_items": len(items),
+        "preparation": prep,
         "batch_ids": batches_created,
     }
 
@@ -189,6 +250,8 @@ def execute_batches(
     verify_mode: Optional[str] = None,
     strict_post_batch: Optional[bool] = None,
     drive_server_side: Optional[bool] = None,
+    preserve_sharing: Optional[bool] = None,
+    notify_shared_users: Optional[bool] = None,
     override_job_settings: bool = False,
     update_job_settings: bool = False,
     single_batch: bool = False,
@@ -221,6 +284,8 @@ def execute_batches(
             "verify_mode": verify_mode,
             "strict_post_batch": strict_post_batch,
             "drive_server_side": drive_server_side,
+            "preserve_sharing": preserve_sharing,
+            "notify_shared_users": notify_shared_users,
         },
         override_job_settings=override_job_settings,
         update_job_settings=update_job_settings,
@@ -228,6 +293,8 @@ def execute_batches(
     eff_mode_override = effective_opts.get("verify_mode") if (override_job_settings or update_job_settings or verify_mode) else None
     eff_strict = bool(effective_opts.get("strict_post_batch", False))
     eff_server_side = bool(effective_opts.get("drive_server_side", True))
+    eff_preserve_sharing = bool(effective_opts.get("preserve_sharing", True))
+    eff_notify_users = bool(effective_opts.get("notify_shared_users", False))
 
     batches = db.list_batches(job_id=target_job_id)
     results: list[dict[str, Any]] = []
@@ -250,6 +317,8 @@ def execute_batches(
                 dest_root_id=batch["dest_root"] or job["dest_root"],
                 verify_mode=active_mode,
                 strict_post_batch=eff_strict,
+                preserve_sharing=eff_preserve_sharing,
+                notify_shared_users=eff_notify_users,
                 resume_dedup=True,
                 dry_run=dry_run,
             )
@@ -307,6 +376,8 @@ def run_migration(
     auto_split: bool = True,
     strict_post_batch: bool = False,
     drive_server_side: bool = True,
+    preserve_sharing: bool = True,
+    notify_shared_users: bool = False,
     single_batch: bool = False,
     export_json_path: Optional[str] = None,
     dry_run: bool = False,
@@ -327,6 +398,8 @@ def run_migration(
         auto_split=auto_split,
         strict_post_batch=strict_post_batch,
         drive_server_side=drive_server_side,
+        preserve_sharing=preserve_sharing,
+        notify_shared_users=notify_shared_users,
         credentials_file=credentials_file,
         rclone_config=rclone_config,
         drive_client=drive_client,
@@ -339,6 +412,8 @@ def run_migration(
         verify_mode=plan_info["verify_mode"],
         strict_post_batch=strict_post_batch,
         drive_server_side=drive_server_side,
+        preserve_sharing=preserve_sharing,
+        notify_shared_users=notify_shared_users,
         override_job_settings=True,
         single_batch=single_batch,
         export_json_path=export_json_path,
@@ -439,6 +514,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--batch-size", type=int, default=100)
     p_plan.add_argument("--batch-size-limit", default="", help="Max bytes per batch, e.g. '50 GB'")
     p_plan.add_argument("--no-auto-split", action="store_true", help="Keep all items in a single batch")
+    p_plan.add_argument("--no-preserve-sharing", action="store_true", help="Do not capture/replicate source email shares")
+    p_plan.add_argument("--notify-shared-users", action="store_true", help="Send Drive notification emails when re-sharing")
 
     p_run = sub.add_parser("run", help="Plan (if --source/--dest given) and execute batches")
     _add_common_flags(p_run)
@@ -449,6 +526,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--batch-size", type=int, default=100)
     p_run.add_argument("--batch-size-limit", default="")
     p_run.add_argument("--no-auto-split", action="store_true")
+    p_run.add_argument("--no-preserve-sharing", action="store_true")
+    p_run.add_argument("--notify-shared-users", action="store_true")
     p_run.add_argument("--strict-post-batch", action="store_true")
     p_run.add_argument("--no-server-side", action="store_true")
     p_run.add_argument("--override-job-settings", action="store_true")
@@ -460,6 +539,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_resume = sub.add_parser("resume", help="Resume an interrupted job with pre-copy deduplication")
     _add_common_flags(p_resume)
     p_resume.add_argument("--job-id", type=int, default=None)
+    p_resume.add_argument("--no-preserve-sharing", action="store_true")
+    p_resume.add_argument("--notify-shared-users", action="store_true")
     p_resume.add_argument("--strict-post-batch", action="store_true")
     p_resume.add_argument("--no-server-side", action="store_true")
     p_resume.add_argument("--override-job-settings", action="store_true")
@@ -507,6 +588,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             batch_size=args.batch_size,
             batch_size_limit=args.batch_size_limit,
             auto_split=not args.no_auto_split,
+            preserve_sharing=not args.no_preserve_sharing,
+            notify_shared_users=args.notify_shared_users,
             credentials_file=args.credentials,
             rclone_config=args.rclone_config,
         )
@@ -523,6 +606,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 auto_split=not args.no_auto_split,
                 strict_post_batch=args.strict_post_batch,
                 drive_server_side=not args.no_server_side,
+                preserve_sharing=not args.no_preserve_sharing,
+                notify_shared_users=args.notify_shared_users,
                 single_batch=args.single_batch,
                 export_json_path=args.export_json,
                 dry_run=args.dry_run,
@@ -538,6 +623,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 verify_mode=override_mode,
                 strict_post_batch=args.strict_post_batch,
                 drive_server_side=not args.no_server_side,
+                preserve_sharing=(False if args.no_preserve_sharing else None),
+                notify_shared_users=(True if args.notify_shared_users else None),
                 override_job_settings=args.override_job_settings,
                 update_job_settings=args.update_job_settings,
                 single_batch=args.single_batch,
@@ -555,6 +642,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             verify_mode=override_mode,
             strict_post_batch=args.strict_post_batch,
             drive_server_side=not args.no_server_side,
+            preserve_sharing=(False if args.no_preserve_sharing else None),
+            notify_shared_users=(True if args.notify_shared_users else None),
             override_job_settings=args.override_job_settings,
             update_job_settings=args.update_job_settings,
             single_batch=args.single_batch,

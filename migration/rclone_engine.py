@@ -275,6 +275,8 @@ def crawl_rclone_source(
         mime_type = entry.get("MimeType", "")
         is_native = is_native_google_doc(mime_type)
         hashes = entry.get("Hashes") or {}
+        raw_size = entry.get("Size")
+        norm_size = None if (raw_size is None or int(raw_size) < 0) else int(raw_size)
         source_md5 = hashes.get("md5") if (verify_mode == "checksum" and not is_native) else None
         discovered.append(
             {
@@ -284,7 +286,7 @@ def crawl_rclone_source(
                 "is_native_doc": is_native,
                 "source_id": entry.get("ID") or f"{source_root.rstrip('/')}/{rel_path}",
                 "source_parent_id": source_root,
-                "size": entry.get("Size"),
+                "size": norm_size,
                 "source_md5": source_md5,
                 "status": "PENDING",
             }

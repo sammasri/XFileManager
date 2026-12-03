@@ -34,11 +34,12 @@ from migration.verifier import DRIVE_METADATA_FIELDS
 class FakeDriveClient(DriveAPIClient):
     """In-memory mock of DriveAPIClient that records API calls and metadata fields."""
 
-    def __init__(self, files_by_id: dict[str, dict], folders: dict[str, list[dict]]) -> None:
+    def __init__(self, files_by_id: dict[str, dict], folders: dict[str, list[dict]], permissions_by_id: dict[str, list[dict]] | None = None) -> None:
         self.service = None
         self._folder_cache = {}
         self.files_by_id = dict(files_by_id)
         self.folders = {k: list(v) for k, v in folders.items()}
+        self.permissions_by_id = {k: list(v) for k, v in (permissions_by_id or {}).items()}
         self.calls: list[tuple[str, dict]] = []
         self._next_id = 100
 
@@ -46,9 +47,19 @@ class FakeDriveClient(DriveAPIClient):
         self.calls.append(("get_file_metadata", {"file_id": file_id, "fields": DRIVE_METADATA_FIELDS}))
         return self.files_by_id.get(file_id)
 
-    def list_folder(self, folder_id: str):
-        self.calls.append(("list_folder", {"folder_id": folder_id}))
+    def list_folder(self, folder_id: str, include_permissions: bool = False):
+        self.calls.append(("list_folder", {"folder_id": folder_id, "include_permissions": include_permissions}))
         return list(self.folders.get(folder_id, []))
+
+    def list_permissions(self, file_id: str):
+        self.calls.append(("list_permissions", {"file_id": file_id}))
+        return list(self.permissions_by_id.get(file_id, []))
+
+    def create_permission(self, file_id: str, perm_body: dict, send_notification_email: bool = False):
+        self.calls.append(("create_permission", {"file_id": file_id, "perm_body": dict(perm_body), "send_notification_email": send_notification_email}))
+        created = {"id": f"perm_{len(self.permissions_by_id.get(file_id, [])) + 1}", **perm_body}
+        self.permissions_by_id.setdefault(file_id, []).append(created)
+        return created
 
     def ensure_folder(self, parent_id: str, name: str) -> str:
         key = (parent_id, name)
@@ -684,6 +695,146 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(fresh_db2.get_latest_job()["options"]["verify_mode"], "size")
         exported_payload = json.loads(Path(json_out).read_text(encoding="utf-8"))
         self.assertEqual(exported_payload["jobs"][0]["options"]["verify_mode"], "size")
+
+    def test_google_docs_sheets_slides_prep_and_sharing_replication(self) -> None:
+        files = {
+            "gdoc": {
+                "id": "gdoc",
+                "name": "Roadmap",
+                "mimeType": "application/vnd.google-apps.document",
+                "parents": ["src_root"],
+                "trashed": False,
+                "shared": True,
+            },
+            "gsheet": {
+                "id": "gsheet",
+                "name": "Budget",
+                "mimeType": "application/vnd.google-apps.spreadsheet",
+                "parents": ["src_root"],
+                "trashed": False,
+                "shared": True,
+                "permissions": [
+                    {"id": "p_owner", "type": "user", "role": "owner", "emailAddress": "owner@example.com"},
+                    {"id": "p_edit", "type": "user", "role": "writer", "emailAddress": "alice@example.com"},
+                    {"id": "p_view", "type": "group", "role": "reader", "emailAddress": "team@example.com"},
+                ],
+            },
+            "gslide": {
+                "id": "gslide",
+                "name": "Pitch Deck",
+                "mimeType": "application/vnd.google-apps.presentation",
+                "parents": ["src_root"],
+                "trashed": False,
+                "shared": False,
+            },
+            "locked": {
+                "id": "locked",
+                "name": "Restricted Doc",
+                "mimeType": "application/vnd.google-apps.document",
+                "parents": ["src_root"],
+                "trashed": False,
+                "capabilities": {"canCopy": False},
+            },
+        }
+        perms = {
+            "gdoc": [
+                {"id": "p1", "type": "user", "role": "owner", "emailAddress": "owner@example.com"},
+                {"id": "p2", "type": "user", "role": "commenter", "emailAddress": "bob@example.com"},
+            ]
+        }
+        folders = {
+            "src_root": [files["gdoc"], files["gsheet"], files["gslide"], files["locked"]],
+            "dst_root": [],
+        }
+        client = FakeDriveClient(files, folders, permissions_by_id=perms)
+
+        plan_info = migrate.plan_migration(
+            source="src_root",
+            dest="dst_root",
+            db_path=self.db_path,
+            engine="drive_api",
+            verify_mode="checksum",
+            preserve_sharing=True,
+            drive_client=client,
+        )
+        prep = plan_info["preparation"]
+        self.assertEqual(prep["breakdown"]["documents"], 2)  # gdoc + locked
+        self.assertEqual(prep["breakdown"]["spreadsheets"], 1)
+        self.assertEqual(prep["breakdown"]["presentations"], 1)
+        self.assertEqual(prep["breakdown"]["manual_review"], 1)
+        self.assertEqual(prep["breakdown"]["shared_items"], 2)
+
+        db = MigrationStateDB(self.db_path)
+        items_by_name = {it["name"]: it for it in db.get_batch_items(plan_info["batch_ids"][0])}
+        self.assertEqual(items_by_name["Restricted Doc"]["status"], "MANUAL_REVIEW")
+        self.assertEqual(
+            [p["emailAddress"] for p in items_by_name["Budget"]["permissions"]],
+            ["alice@example.com", "team@example.com"],
+        )
+        self.assertEqual(
+            [p["emailAddress"] for p in items_by_name["Roadmap"]["permissions"]],
+            ["bob@example.com"],
+        )
+
+        # Export to JSON and confirm permissions are preserved in JSON too
+        json_out = os.path.join(self.tmp.name, "shared_plan.json")
+        db.export_to_json(json_out)
+        exported = json.loads(Path(json_out).read_text(encoding="utf-8"))
+        self.assertTrue(any(it.get("permissions") for it in exported["items"]))
+
+        # Execute batch: copies Docs/Sheets/Slides natively and shares with emails
+        exec_res = migrate.execute_batches(
+            db=db,
+            job_id=plan_info["job_id"],
+            notify_shared_users=False,
+            drive_client=client,
+        )
+        batch_res = exec_res["batches_processed"][0]
+        self.assertEqual(batch_res["permissions_applied"], 2)
+        self.assertEqual(batch_res["permissions_failed"], 0)
+
+        after_by_name = {it["name"]: it for it in db.get_batch_items(plan_info["batch_ids"][0])}
+        for doc_name in ("Roadmap", "Budget", "Pitch Deck"):
+            self.assertEqual(after_by_name[doc_name]["status"], "VERIFIED")
+            self.assertEqual(after_by_name[doc_name]["verified_method"], "metadata_only")
+
+        self.assertEqual(after_by_name["Budget"]["permissions_status"], "APPLIED")
+        budget_dest_id = after_by_name["Budget"]["dest_id"]
+        self.assertEqual(
+            {(p["emailAddress"], p["role"]) for p in client.permissions_by_id[budget_dest_id]},
+            {("alice@example.com", "writer"), ("team@example.com", "reader")},
+        )
+
+        # Confirm rclone plan warns about native Google Docs & sharing
+        rclone_runner = FakeRcloneRunner(
+            {
+                "gdrive:src": [
+                    {
+                        "Path": "Roadmap",
+                        "Name": "Roadmap",
+                        "MimeType": "application/vnd.google-apps.document",
+                        "Size": -1,
+                    }
+                ]
+            }
+        )
+        rc_plan = migrate.plan_migration(
+            source="gdrive:src",
+            dest="sdrive:dst",
+            db_path=os.path.join(self.tmp.name, "rc.db"),
+            engine="rclone",
+            preserve_sharing=True,
+            rclone_runner=rclone_runner,
+        )
+        self.assertEqual(rc_plan["preparation"]["breakdown"]["documents"], 1)
+        self.assertTrue(len(rc_plan["preparation"]["warnings"]) >= 1)
+
+        # Confirm notebook Cell 1 exposes Preserve_Sharing and Notify_Shared_Users
+        nb_path = Path(__file__).resolve().parent.parent / "xfilemanager.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        cell1_src = "".join(nb["cells"][1]["source"])
+        self.assertIn("Preserve_Sharing", cell1_src)
+        self.assertIn("Notify_Shared_Users", cell1_src)
 
 
 if __name__ == "__main__":
