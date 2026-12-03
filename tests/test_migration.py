@@ -1613,6 +1613,114 @@ class _DriveAPIClient:
         st_final = ns["JsonMigrationState"](state_path)
         self.assertEqual(st_final.get_consistency_report(jid)["status"], "CONSISTENT_COMPLETE")
 
+    def test_override_and_update_rebatches_pending_items(self) -> None:
+        nb_path = Path(__file__).resolve().parent.parent / "xfilemanager.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        cell0_src = "".join(nb["cells"][0]["source"])
+        cell1_src = "".join(nb["cells"][1]["source"])
+
+        shared_start = cell0_src.index("# ---- Shared Migration Constants & Helpers")
+        shared_end = cell0_src.index("# Assuming these helper functions/regexes exist in your environment")
+        shared_defs = cell0_src[shared_start:shared_end].split("migration_job_state = None")[0]
+
+        ns = {
+            "os": os,
+            "re": __import__("re"),
+            "json": json,
+            "hashlib": __import__("hashlib"),
+            "mimetypes": __import__("mimetypes"),
+            "subprocess": __import__("subprocess"),
+            "tempfile": __import__("tempfile"),
+            "datetime": __import__("datetime").datetime,
+            "timezone": __import__("datetime").timezone,
+            "colab_files": None,
+            "drive": None,
+        }
+        exec(compile(shared_defs, "cell0_shared.py", "exec"), ns)
+
+        # Create 10 batches of 100 items: Batches 1..4 DONE (400 items), Batches 5..10 PLANNED (600 items)
+        state_path = os.path.join(self.tmp.name, "rebatch_state.json")
+        state = ns["JsonMigrationState"](state_path)
+        all_items = []
+        for idx in range(1, 1001):
+            done_flag = idx <= 400
+            all_items.append({
+                "relative_path": f"FolderA/f_{idx:04d}.bin",
+                "name": f"f_{idx:04d}.bin",
+                "mime_type": "application/octet-stream",
+                "is_native_doc": 0,
+                "source_id": f"src_{idx}",
+                "dest_id": f"dst_{idx}" if done_flag else None,
+                "size": 100,
+                "source_md5": "m1",
+                "dest_md5": "m1" if done_flag else None,
+                "verified_method": "checksum" if done_flag else None,
+                "status": "VERIFIED" if done_flag else "PENDING",
+            })
+        baseline = ns["compute_job_baseline"](all_items, total_batches=10)
+        with state.batch_transaction():
+            jid = state.create_job(
+                "1Src",
+                "1Dst",
+                "drive_api",
+                "checksum",
+                options={"verify_mode": "checksum", "auto_split": True, "batch_size": 100, "batch_size_limit": "", "preserve_sharing": False, "baseline": baseline},
+            )
+            for bnum in range(1, 11):
+                bid = state.create_batch(jid, bnum, "drive_api", "checksum", "1Src", "1Dst", status="DONE" if bnum <= 4 else "PLANNED")
+                state.add_items(bid, all_items[(bnum - 1) * 100 : bnum * 100])
+
+        stub_cls = '''
+class _DriveAPIClient:
+    def __init__(self, creds_file=None):
+        self._fcache = {}
+    def ensure_folder(self, parent_id, name):
+        return f"dir_{name}"
+    def list_folder(self, fid, include_permissions=False):
+        return []
+    def copy_file(self, src_id, dst_parent_id, name):
+        return {"id": f"d_{src_id}", "name": name, "mimeType": "application/octet-stream", "size": "100", "md5Checksum": "m1", "parents": [dst_parent_id], "trashed": False}
+'''
+        ns["Migration_JSON_Path"] = state_path
+
+        # 1) Override_Job_Settings=True, Update_Job_Settings=False with Batch_Size=250:
+        # Next batch runs 250 items; remaining 350 items stay split at original 100-item size (100, 100, 100, 50); saved options stay 100.
+        c1_override_only = (
+            cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"')
+            .replace("Batch_Size = 100", "Batch_Size = 250")
+            .replace("Override_Job_Settings = False", "Override_Job_Settings = True")
+            .replace("Preserve_Sharing = True", "Preserve_Sharing = False")
+            .replace('State_JSON = ""', f'State_JSON = {json.dumps(state_path)}')
+            .replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")
+        )
+        exec(compile(c1_override_only, "cell1_override.py", "exec"), dict(ns))
+        st1 = ns["JsonMigrationState"](state_path)
+        self.assertEqual(st1.get_job(jid)["options"]["batch_size"], 100)
+        b_after_override = st1.list_batches(jid)
+        self.assertEqual([b["item_count"] for b in b_after_override], [100, 100, 100, 100, 250, 100, 100, 100, 50])
+        self.assertEqual([b["status"] for b in b_after_override[:5]], ["DONE"] * 5)
+
+        # 2) Override_Job_Settings=True, Update_Job_Settings=True with Batch_Size=600, Batch_Size_Limit="200gb":
+        # Permanently updates options in JSON AND re-packs all remaining 350 items into a single DONE batch (#6/6)!
+        c1_update_perm = (
+            cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"')
+            .replace("Batch_Size = 100", "Batch_Size = 600")
+            .replace('Batch_Size_Limit = ""', 'Batch_Size_Limit = "200gb"')
+            .replace("Override_Job_Settings = False", "Override_Job_Settings = True")
+            .replace("Update_Job_Settings = False", "Update_Job_Settings = True")
+            .replace("Preserve_Sharing = True", "Preserve_Sharing = False")
+            .replace('State_JSON = ""', f'State_JSON = {json.dumps(state_path)}')
+            .replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")
+        )
+        exec(compile(c1_update_perm, "cell1_update.py", "exec"), dict(ns))
+        st2 = ns["JsonMigrationState"](state_path)
+        self.assertEqual(st2.get_job(jid)["options"]["batch_size"], 600)
+        self.assertEqual(st2.get_job(jid)["options"]["batch_size_limit"], "200gb")
+        b_final = st2.list_batches(jid)
+        self.assertEqual([b["item_count"] for b in b_final], [100, 100, 100, 100, 250, 350])
+        self.assertEqual([b["status"] for b in b_final], ["DONE"] * 6)
+        self.assertEqual(st2.get_consistency_report(jid)["status"], "CONSISTENT_COMPLETE")
+
 
 if __name__ == "__main__":
     unittest.main()
