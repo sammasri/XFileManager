@@ -24,6 +24,7 @@ try:
         MigrationStateDB,
         VERIFY_MODES,
         classify_google_doc,
+        compute_job_baseline,
         resolve_verify_mode,
         split_items_into_batches,
     )
@@ -45,6 +46,7 @@ except ImportError:
         MigrationStateDB,
         VERIFY_MODES,
         classify_google_doc,
+        compute_job_baseline,
         resolve_verify_mode,
         split_items_into_batches,
     )
@@ -157,6 +159,13 @@ def plan_migration(
             items = crawl_rclone_source(runner, source, verify_mode=resolved_mode)
 
     prep = summarize_plan_items(items, resolved_engine, preserve_sharing)
+    chunks = split_items_into_batches(
+        items,
+        batch_size=batch_size,
+        batch_size_limit=batch_size_limit,
+        auto_split=auto_split,
+    )
+    baseline = compute_job_baseline(items, total_batches=len(chunks))
 
     job_options = {
         "verify_mode": resolved_mode,
@@ -167,6 +176,7 @@ def plan_migration(
         "drive_server_side": bool(drive_server_side),
         "preserve_sharing": bool(preserve_sharing),
         "notify_shared_users": bool(notify_shared_users),
+        "baseline": baseline,
     }
     job_id = db.create_job(
         source_root=source,
@@ -178,12 +188,6 @@ def plan_migration(
     )
 
     batches_created: list[int] = []
-    chunks = split_items_into_batches(
-        items,
-        batch_size=batch_size,
-        batch_size_limit=batch_size_limit,
-        auto_split=auto_split,
-    )
     for idx, chunk in enumerate(chunks, start=1):
         bid = db.create_batch(
             job_id=job_id,
@@ -205,6 +209,7 @@ def plan_migration(
         "batch_size_limit": batch_size_limit,
         "preserve_sharing": bool(preserve_sharing),
         "total_items": len(items),
+        "baseline": baseline,
         "preparation": prep,
         "batch_ids": batches_created,
     }
@@ -356,12 +361,15 @@ def execute_batches(
     if export_json_path:
         exported_info = db.export_to_json(json_path=export_json_path, job_id=target_job_id)
 
+    consistency_report = db.get_consistency_report(target_job_id)
+
     return {
         "job_id": target_job_id,
         "effective_options": effective_opts,
         "batches_processed": results,
         "halted_at_batch": halted_at_batch,
         "exported_json": exported_info,
+        "consistency_report": consistency_report,
     }
 
 
@@ -561,6 +569,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--db", default="migration_state.db")
     p_status.add_argument("--job-id", type=int, default=None)
 
+    p_report = sub.add_parser("report", help="Print data consistency report and error file documentation")
+    p_report.add_argument("--db", default="migration_state.db")
+    p_report.add_argument("--job-id", type=int, default=None)
+
     p_export = sub.add_parser("export-json", help="Export SQLite state to JSON for Colab notebook")
     p_export.add_argument("--db", default="migration_state.db")
     p_export.add_argument("--out", default="migration_state.json")
@@ -671,6 +683,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     elif args.command == "import-json":
         db = MigrationStateDB(args.db)
         out = db.import_from_json(json_path=args.json_in, replace=args.replace)
+    elif args.command == "report":
+        db = MigrationStateDB(args.db)
+        out = db.get_consistency_report(job_id=args.job_id)
     else:  # status
         db = MigrationStateDB(args.db)
         out = db.get_summary(job_id=args.job_id)

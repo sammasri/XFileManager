@@ -836,6 +836,91 @@ class MigrationTests(unittest.TestCase):
         self.assertIn("Preserve_Sharing", cell1_src)
         self.assertIn("Notify_Shared_Users", cell1_src)
 
+    def test_baseline_and_consistency_report_with_error_docs(self) -> None:
+        files = {
+            "f1": {"id": "f1", "name": "part1.bin", "mimeType": "application/octet-stream", "size": "1000", "md5Checksum": "m1", "parents": ["src"], "trashed": False},
+            "f2": {"id": "f2", "name": "part2.bin", "mimeType": "application/octet-stream", "size": "1000", "md5Checksum": "m2", "parents": ["src"], "trashed": False},
+        }
+        client = FakeDriveClient(files, {"src": [files["f1"], files["f2"]], "dst": []})
+        json_out = os.path.join(self.tmp.name, "report_state.json")
+
+        # 1. Plan determines full size upfront (2000 B across 2 batches)
+        plan_info = migrate.plan_migration(
+            source="src",
+            dest="dst",
+            db_path=self.db_path,
+            engine="drive_api",
+            verify_mode="checksum",
+            batch_size=1,
+            drive_client=client,
+        )
+        self.assertEqual(plan_info["baseline"]["total_size_bytes"], 2000)
+        self.assertEqual(plan_info["baseline"]["copyable_items"], 2)
+        self.assertEqual(plan_info["baseline"]["planned_batches"], 2)
+
+        # 2. Run batch 1 -> JSON includes IN_PROGRESS consistency report (50%)
+        db = MigrationStateDB(self.db_path)
+        res1 = migrate.execute_batches(
+            db=db,
+            job_id=plan_info["job_id"],
+            single_batch=True,
+            export_json_path=json_out,
+            drive_client=client,
+        )
+        mid_report = res1["consistency_report"]
+        self.assertEqual(mid_report["status"], "IN_PROGRESS")
+        self.assertFalse(mid_report["is_final"])
+        self.assertEqual(mid_report["expected"]["total_size_bytes"], 2000)
+        self.assertEqual(mid_report["transferred"]["transferred_size_bytes"], 1000)
+        self.assertEqual(mid_report["transferred"]["remaining_size_bytes"], 1000)
+        self.assertEqual(mid_report["transferred"]["size_coverage_pct"], 50.0)
+        self.assertEqual(mid_report["batches"]["next_batch_number"], 2)
+
+        exported_mid = json.loads(Path(json_out).read_text(encoding="utf-8"))
+        self.assertEqual(exported_mid["jobs"][0]["consistency_report"]["status"], "IN_PROGRESS")
+
+        # 3. Run batch 2 -> Final consistency report is CONSISTENT_COMPLETE (100%)
+        res2 = migrate.execute_batches(
+            db=db,
+            job_id=plan_info["job_id"],
+            single_batch=True,
+            export_json_path=json_out,
+            drive_client=client,
+        )
+        final_report = res2["consistency_report"]
+        self.assertEqual(final_report["status"], "CONSISTENT_COMPLETE")
+        self.assertTrue(final_report["is_final"])
+        self.assertTrue(final_report["is_consistent"])
+        self.assertEqual(final_report["transferred"]["size_delta_bytes"], 0)
+        self.assertEqual(final_report["transferred"]["size_coverage_pct"], 100.0)
+        self.assertEqual(final_report["error_count"], 0)
+
+        # 4. Verify error_files documentation when a file or permission fails
+        err_db_path = os.path.join(self.tmp.name, "err.db")
+        class FailingClient(FakeDriveClient):
+            def copy_file(self, source_id, dest_parent_id, name):
+                if name == "part2.bin":
+                    raise RuntimeError("Quota exceeded on part2")
+                return super().copy_file(source_id, dest_parent_id, name)
+
+        err_client = FailingClient(files, {"src": [files["f1"], files["f2"]], "dst": []})
+        err_res = migrate.run_migration(
+            source="src",
+            dest="dst",
+            db_path=err_db_path,
+            engine="drive_api",
+            verify_mode="checksum",
+            batch_size=2,
+            export_json_path=json_out,
+            drive_client=err_client,
+        )
+        err_report = err_res["execution"]["consistency_report"]
+        self.assertEqual(err_report["status"], "COMPLETED_WITH_ISSUES")
+        self.assertFalse(err_report["is_consistent"])
+        self.assertEqual(err_report["error_count"], 1)
+        self.assertEqual(err_report["error_files"][0]["name"], "part2.bin")
+        self.assertIn("Quota exceeded", err_report["error_files"][0]["error_message"])
+
 
 if __name__ == "__main__":
     unittest.main()

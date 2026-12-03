@@ -40,6 +40,225 @@ def classify_google_doc(mime_type: Optional[str]) -> Optional[str]:
     return GOOGLE_WORKSPACE_DOC_MIMES.get(mime_type or "", "other_native")
 
 
+def format_bytes(num_bytes: int) -> str:
+    """Format byte count into human-readable string."""
+    val = float(max(0, num_bytes or 0))
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if val < 1024.0 or unit == "PB":
+            return f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{val:.2f} B"
+
+
+def compute_job_baseline(
+    items: list[dict[str, Any]], total_batches: int = 0
+) -> dict[str, Any]:
+    """Compute initial source baseline (full byte size, item counts, native docs, shares) during Plan."""
+    total_size = 0
+    copyable = 0
+    manual_review = 0
+    shared = 0
+    docs = sheets = slides = other_native = binary = 0
+    for it in items:
+        sz = int(it.get("size") or 0)
+        if it.get("status") == "MANUAL_REVIEW":
+            manual_review += 1
+        else:
+            copyable += 1
+            total_size += sz
+        if it.get("permissions"):
+            shared += 1
+        kind = classify_google_doc(it.get("mime_type"))
+        if kind == "document":
+            docs += 1
+        elif kind == "spreadsheet":
+            sheets += 1
+        elif kind == "presentation":
+            slides += 1
+        elif kind == "other_native":
+            other_native += 1
+        else:
+            binary += 1
+    return {
+        "total_items": len(items),
+        "copyable_items": copyable,
+        "manual_review_items": manual_review,
+        "total_size_bytes": total_size,
+        "total_size_human": format_bytes(total_size),
+        "binary_files": binary,
+        "native_docs": {
+            "documents": docs,
+            "spreadsheets": sheets,
+            "presentations": slides,
+            "other_native": other_native,
+        },
+        "shared_items": shared,
+        "planned_batches": total_batches,
+    }
+
+
+def build_consistency_report(
+    job: dict[str, Any],
+    batches: list[dict[str, Any]],
+    items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """
+    Build live/final data consistency report comparing baseline source totals against
+    transferred/verified items, plus full documentation of every file with copy or permission errors.
+    """
+    baseline = (job.get("options") or {}).get("baseline") or compute_job_baseline(
+        items, total_batches=len(batches)
+    )
+    batch_num_by_id = {b["id"]: b.get("batch_number") for b in batches}
+
+    verified_items = copied_unverified = pending_items = failed_items = manual_review = 0
+    transferred_bytes = verified_bytes = 0
+    share_total = share_applied = share_partial = share_failed = share_pending = 0
+    error_files: list[dict[str, Any]] = []
+
+    for it in items:
+        st = it.get("status", "PENDING")
+        sz = int(it.get("size") or 0)
+        if st == "VERIFIED":
+            verified_items += 1
+            verified_bytes += sz
+            transferred_bytes += sz
+        elif st == "COPIED_UNVERIFIED":
+            copied_unverified += 1
+            transferred_bytes += sz
+        elif st == "FAILED":
+            failed_items += 1
+        elif st == "MANUAL_REVIEW":
+            manual_review += 1
+        else:  # PENDING or COPIED
+            pending_items += 1
+
+        p_st = it.get("permissions_status") or "NONE"
+        has_perms = bool(it.get("permissions")) or p_st != "NONE"
+        if has_perms:
+            share_total += 1
+            if p_st == "APPLIED":
+                share_applied += 1
+            elif p_st == "PARTIAL":
+                share_partial += 1
+            elif p_st == "FAILED":
+                share_failed += 1
+            elif p_st == "PENDING":
+                share_pending += 1
+
+        if st in ("FAILED", "MANUAL_REVIEW") or p_st in ("FAILED", "PARTIAL"):
+            error_files.append(
+                {
+                    "item_id": it.get("id"),
+                    "batch_id": it.get("batch_id"),
+                    "batch_number": batch_num_by_id.get(it.get("batch_id")),
+                    "relative_path": it.get("relative_path"),
+                    "name": it.get("name"),
+                    "mime_type": it.get("mime_type"),
+                    "size": it.get("size"),
+                    "source_id": it.get("source_id"),
+                    "dest_id": it.get("dest_id"),
+                    "status": st,
+                    "error_message": it.get("error_message"),
+                    "permissions_status": p_st,
+                    "permissions_error": it.get("permissions_error"),
+                    "updated_at": it.get("updated_at"),
+                }
+            )
+
+    expected_bytes = int(baseline.get("total_size_bytes") or 0)
+    expected_copyable = int(baseline.get("copyable_items") or 0)
+    completed_items = verified_items + copied_unverified
+    remaining_bytes = max(0, expected_bytes - transferred_bytes)
+    size_delta = expected_bytes - transferred_bytes
+
+    size_pct = (
+        round((transferred_bytes / expected_bytes) * 100.0, 2)
+        if expected_bytes > 0
+        else (100.0 if completed_items == expected_copyable else 0.0)
+    )
+    item_pct = (
+        round((completed_items / expected_copyable) * 100.0, 2)
+        if expected_copyable > 0
+        else 100.0
+    )
+
+    done_batches = sum(1 for b in batches if b.get("status") == "DONE")
+    failed_batches = sum(1 for b in batches if b.get("status") == "FAILED")
+    running_batches = sum(1 for b in batches if b.get("status") in ("RUNNING", "VERIFYING"))
+    planned_batches = sum(1 for b in batches if b.get("status") == "PLANNED")
+    next_batch = next((b.get("batch_number") for b in batches if b.get("status") != "DONE"), None)
+
+    is_final = bool(batches) and pending_items == 0 and running_batches == 0 and (
+        done_batches == len(batches) or failed_batches > 0
+    )
+    is_consistent = (
+        completed_items == expected_copyable
+        and size_delta == 0
+        and failed_items == 0
+        and share_failed == 0
+        and share_partial == 0
+    )
+
+    if not is_final and next_batch is not None:
+        overall_status = "IN_PROGRESS"
+    elif is_consistent and copied_unverified == 0:
+        overall_status = "CONSISTENT_COMPLETE"
+    elif is_consistent and copied_unverified > 0:
+        overall_status = "CONSISTENT_UNVERIFIED"
+    else:
+        overall_status = "COMPLETED_WITH_ISSUES"
+
+    return {
+        "generated_at": utc_now(),
+        "job_id": job.get("id"),
+        "status": overall_status,
+        "is_final": is_final,
+        "is_consistent": is_consistent,
+        "expected": {
+            "total_items": baseline.get("total_items", len(items)),
+            "copyable_items": expected_copyable,
+            "manual_review_items": baseline.get("manual_review_items", manual_review),
+            "total_size_bytes": expected_bytes,
+            "total_size_human": format_bytes(expected_bytes),
+        },
+        "transferred": {
+            "completed_items": completed_items,
+            "verified_items": verified_items,
+            "copied_unverified_items": copied_unverified,
+            "pending_items": pending_items,
+            "failed_items": failed_items,
+            "manual_review_items": manual_review,
+            "transferred_size_bytes": transferred_bytes,
+            "transferred_size_human": format_bytes(transferred_bytes),
+            "verified_size_bytes": verified_bytes,
+            "verified_size_human": format_bytes(verified_bytes),
+            "remaining_size_bytes": remaining_bytes,
+            "remaining_size_human": format_bytes(remaining_bytes),
+            "size_delta_bytes": size_delta,
+            "size_coverage_pct": size_pct,
+            "item_coverage_pct": item_pct,
+        },
+        "sharing": {
+            "items_with_shares": share_total,
+            "applied": share_applied,
+            "partial": share_partial,
+            "failed": share_failed,
+            "pending": share_pending,
+        },
+        "batches": {
+            "total_batches": len(batches),
+            "done_batches": done_batches,
+            "failed_batches": failed_batches,
+            "running_batches": running_batches,
+            "planned_batches": planned_batches,
+            "next_batch_number": next_batch,
+        },
+        "error_count": len(error_files),
+        "error_files": error_files,
+    }
+
+
 def utc_now() -> str:
     """Return current UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).isoformat()
@@ -612,6 +831,17 @@ class MigrationStateDB:
         self.update_batch_status(batch_id, "FAILED", error_message=reason)
         return False
 
+    def get_consistency_report(self, job_id: Optional[int] = None) -> Optional[dict[str, Any]]:
+        """Build live/final consistency report + error documentation for a job."""
+        job = self.get_job(job_id) if job_id is not None else self.get_latest_job()
+        if not job:
+            return None
+        batches = self.list_batches(job_id=job["id"])
+        items: list[dict[str, Any]] = []
+        for b in batches:
+            items.extend(self.get_batch_items(b["id"]))
+        return build_consistency_report(job, batches, items)
+
     def get_summary(self, job_id: Optional[int] = None) -> dict[str, Any]:
         batches = self.list_batches(job_id=job_id)
         summary_batches = []
@@ -621,7 +851,12 @@ class MigrationStateDB:
             for s, c in counts.items():
                 totals[s] = totals.get(s, 0) + c
             summary_batches.append({**b, "item_counts": counts})
-        return {"batches": summary_batches, "item_totals": totals}
+        report = self.get_consistency_report(job_id=job_id)
+        return {
+            "batches": summary_batches,
+            "item_totals": totals,
+            "consistency_report": report,
+        }
 
     def export_to_json(
         self, json_path: str = "migration_state.json", job_id: Optional[int] = None
@@ -669,6 +904,21 @@ class MigrationStateDB:
                     self._hydrate_item(r)
                     for r in conn.execute("SELECT * FROM items ORDER BY id ASC").fetchall()
                 ]
+
+        # Attach live consistency_report & baseline onto each exported job
+        batches_by_job: dict[Any, list[dict[str, Any]]] = {}
+        for b in batches:
+            batches_by_job.setdefault(b.get("job_id"), []).append(b)
+        items_by_batch: dict[Any, list[dict[str, Any]]] = {}
+        for it in items:
+            items_by_batch.setdefault(it.get("batch_id"), []).append(it)
+        for j in jobs:
+            if not j:
+                continue
+            jb = batches_by_job.get(j["id"], [])
+            ji = [it for b in jb for it in items_by_batch.get(b["id"], [])]
+            j["baseline"] = (j.get("options") or {}).get("baseline") or compute_job_baseline(ji, len(jb))
+            j["consistency_report"] = build_consistency_report(j, jb, ji)
 
         payload = {
             "schema_version": 1,
