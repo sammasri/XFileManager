@@ -1038,6 +1038,99 @@ class _DriveAPIClient:
         self.assertEqual(reloaded["jobs"][0]["consistency_report"]["status"], "CONSISTENT_COMPLETE")
         self.assertEqual(len(auto_downloads), 0)
 
+    def test_transfer_method_dropdown_source_dir_vs_content(self) -> None:
+        nb_path = Path(__file__).resolve().parent.parent / "xfilemanager.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        cell0_src = "".join(nb["cells"][0]["source"])
+        cell1_src = "".join(nb["cells"][1]["source"])
+        cell8_src = "".join(nb["cells"][8]["source"])
+
+        shared_start = cell0_src.index("# ---- Shared Migration Constants & Helpers")
+        shared_end = cell0_src.index("# Assuming these helper functions/regexes exist in your environment")
+        shared_defs = cell0_src[shared_start:shared_end].split("migration_job_state = None")[0]
+
+        ast.parse(shared_defs)
+        ast.parse(cell1_src)
+        ast.parse(cell8_src)
+
+        for src in (cell1_src, cell8_src):
+            self.assertIn('#@param ["SourceDir -> Dest/", "SourceDir Content -> Dest/"]', src)
+            self.assertIn("Transfer_Method =", src)
+
+        ns = {
+            "os": os,
+            "re": __import__("re"),
+            "json": json,
+            "hashlib": __import__("hashlib"),
+            "mimetypes": __import__("mimetypes"),
+            "subprocess": __import__("subprocess"),
+            "tempfile": __import__("tempfile"),
+            "datetime": __import__("datetime").datetime,
+            "timezone": __import__("datetime").timezone,
+            "colab_files": None,
+            "Migration_JSON_Path": os.path.join(self.tmp.name, "tm_state.json"),
+        }
+        exec(compile(shared_defs, "cell0_shared.py", "exec"), ns)
+
+        # Helper path tests for rclone remote & local paths
+        self.assertEqual(ns["extract_rclone_source_dir_name"]("gdrive:Team/FolderA/"), "FolderA")
+        self.assertEqual(ns["extract_rclone_source_dir_name"]("gdrive:"), "gdrive")
+        self.assertEqual(ns["join_rclone_target"]("sdrive:", "FolderA"), "sdrive:FolderA")
+        self.assertEqual(ns["join_rclone_target"]("sdrive:DestRoot/", "FolderA"), "sdrive:DestRoot/FolderA")
+
+        # Local crawl under both modes
+        local_src = os.path.join(self.tmp.name, "FolderA")
+        os.makedirs(os.path.join(local_src, "Sub"), exist_ok=True)
+        Path(os.path.join(local_src, "Sub", "a.bin")).write_bytes(b"hello")
+
+        content_items = ns["crawl_local_source_items"](local_src, "size", include_source_dir=False)
+        self.assertEqual([i["relative_path"] for i in content_items], ["Sub/a.bin"])
+
+        dir_items = ns["crawl_local_source_items"](local_src, "size", include_source_dir=True)
+        self.assertEqual([i["relative_path"] for i in dir_items], ["FolderA/Sub/a.bin"])
+
+        # Cell 1 Drive Plan under "SourceDir -> Dest/" keeps Dest/<SourceDir>/... prefix
+        json_drive = os.path.join(self.tmp.name, "drive_dir_state.json")
+        stub_cls = '''
+class _DriveAPIClient:
+    def __init__(self, creds_file=None):
+        pass
+    def get_meta(self, fid):
+        return {"id": fid, "name": "FolderA", "mimeType": "application/vnd.google-apps.folder"}
+    def list_folder(self, fid, include_permissions=False):
+        if fid == "src_folder_id":
+            return [{"id": "f1", "name": "doc.bin", "mimeType": "application/octet-stream", "size": "5", "md5Checksum": "abc", "parents": ["src_folder_id"], "trashed": False}]
+        return []
+'''
+        c1_plan = (
+            cell1_src.replace('Operation = "Status"', 'Operation = "Plan"')
+            .replace('Transfer_Method = "SourceDir Content -> Dest/"', 'Transfer_Method = "SourceDir -> Dest/"')
+            .replace('Source = ""', 'Source = "src_folder_id"')
+            .replace('Destination = ""', 'Destination = "dst_folder_id"')
+            .replace('State_JSON = ""', f'State_JSON = {json.dumps(json_drive)}')
+        )
+        c1_plan = c1_plan.replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")
+        exec(compile(c1_plan, "cell1_plan_dir.py", "exec"), dict(ns))
+        saved_drive = json.loads(Path(json_drive).read_text(encoding="utf-8"))
+        self.assertEqual(saved_drive["jobs"][0]["options"]["transfer_method"], "SourceDir -> Dest/")
+        self.assertEqual(saved_drive["items"][0]["relative_path"], "FolderA/doc.bin")
+
+        # Cell 8 rclone Plan under "SourceDir -> Dest/" resolves batch dest_root to remote:Dest/FolderA
+        json_rclone = os.path.join(self.tmp.name, "rclone_dir_state.json")
+        c8_plan = (
+            cell8_src.replace('Operation = "Status"', 'Operation = "Plan"')
+            .replace('Transfer_Method = "SourceDir Content -> Dest/"', 'Transfer_Method = "SourceDir -> Dest/"')
+            .replace('Source = ""', f'Source = {json.dumps(local_src)}')
+            .replace('Destination = ""', 'Destination = "sdrive:Dest"')
+            .replace('State_JSON = ""', f'State_JSON = {json.dumps(json_rclone)}')
+        )
+        exec(compile(c8_plan, "cell8_plan_dir.py", "exec"), dict(ns))
+        saved_rc = json.loads(Path(json_rclone).read_text(encoding="utf-8"))
+        self.assertEqual(saved_rc["jobs"][0]["dest_root"], "sdrive:Dest")
+        self.assertEqual(saved_rc["jobs"][0]["options"]["transfer_method"], "SourceDir -> Dest/")
+        self.assertEqual(saved_rc["batches"][0]["dest_root"], "sdrive:Dest/FolderA")
+        self.assertEqual(saved_rc["items"][0]["relative_path"], "Sub/a.bin")
+
 
 if __name__ == "__main__":
     unittest.main()
