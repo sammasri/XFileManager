@@ -1163,6 +1163,106 @@ class _DriveAPIClient:
         self.assertEqual([b["status"] for b in ps_state["batches"]], ["DONE", "PLANNED"])
         self.assertEqual(ps_state["jobs"][0]["consistency_report"]["status"], "IN_PROGRESS")
 
+    def test_cell1_resolves_colab_drive_paths_urls_and_retries(self) -> None:
+        nb_path = Path(__file__).resolve().parent.parent / "xfilemanager.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        cell0_src = "".join(nb["cells"][0]["source"])
+        cell1_src = "".join(nb["cells"][1]["source"])
+        ast.parse(cell1_src)
+
+        shared_start = cell0_src.index("# ---- Shared Migration Constants & Helpers")
+        shared_end = cell0_src.index("# Assuming these helper functions/regexes exist in your environment")
+        shared_defs = cell0_src[shared_start:shared_end].split("migration_job_state = None")[0]
+
+        ns = {
+            "os": os,
+            "re": __import__("re"),
+            "json": json,
+            "hashlib": __import__("hashlib"),
+            "mimetypes": __import__("mimetypes"),
+            "subprocess": __import__("subprocess"),
+            "tempfile": __import__("tempfile"),
+            "datetime": __import__("datetime").datetime,
+            "timezone": __import__("datetime").timezone,
+            "colab_files": None,
+            "Migration_JSON_Path": os.path.join(self.tmp.name, "resolve_state.json"),
+        }
+        exec(compile(shared_defs, "cell0_shared.py", "exec"), ns)
+
+        # Extract Cell 1 class & helper defs up to `_default_json =`
+        cell1_defs = cell1_src.split('_default_json = globals().get')[0]
+        exec(compile(cell1_defs, "cell1_defs.py", "exec"), ns)
+
+        self.assertEqual(
+            ns["_extract_drive_url_id"]("https://drive.google.com/drive/u/0/folders/1AbC_dEf-123?usp=sharing"),
+            "1AbC_dEf-123",
+        )
+        self.assertEqual(
+            ns["_parse_mounted_drive_path"]("/content/drive/MyDrive/ملفات غراس الخير"),
+            ("mydrive", ["ملفات غراس الخير"]),
+        )
+        self.assertEqual(
+            ns["_parse_mounted_drive_path"]("/content/drive/Shareddrives/Team Archive/2026"),
+            ("shared", ["Team Archive", "2026"]),
+        )
+
+        class _FakeReq:
+            def __init__(self, fn):
+                self._fn = fn
+            def execute(self):
+                return self._fn()
+
+        class _FakeDrivesApi:
+            def list(self, pageSize=100, pageToken=None):
+                return _FakeReq(lambda: {"drives": [{"id": "0ADrive123", "name": "Team Archive"}]})
+
+        class _FakeFilesApi:
+            def __init__(self):
+                self.calls = 0
+            def list(self, q="", fields="", pageSize=10, pageToken=None, supportsAllDrives=True, includeItemsFromAllDrives=True):
+                def _run():
+                    self.calls += 1
+                    if "'root' in parents" in q and "ملفات غراس الخير" in q:
+                        return {"files": [{"id": "1ArabicFolderId", "name": "ملفات غراس الخير", "mimeType": "application/vnd.google-apps.folder"}]}
+                    if "'0ADrive123' in parents" in q and "2026" in q:
+                        return {"files": [{"id": "1Sub2026Id", "name": "2026", "mimeType": "application/vnd.google-apps.folder"}]}
+                    return {"files": []}
+                return _FakeReq(_run)
+
+        class _FakeSvc:
+            def __init__(self):
+                self._files = _FakeFilesApi()
+                self._drives = _FakeDrivesApi()
+            def files(self):
+                return self._files
+            def drives(self):
+                return self._drives
+
+        client = object.__new__(ns["_DriveAPIClient"])
+        client.svc = _FakeSvc()
+        client._fcache = {}
+
+        self.assertEqual(client.resolve_target_id("/content/drive/MyDrive/ملفات غراس الخير"), "1ArabicFolderId")
+        self.assertEqual(client.resolve_target_id("/content/drive/MyDrive"), "root")
+        self.assertEqual(client.resolve_target_id("/content/drive/Shareddrives/Team Archive/2026"), "1Sub2026Id")
+        self.assertEqual(client.resolve_target_id("https://drive.google.com/drive/folders/1XYZ789"), "1XYZ789")
+        self.assertEqual(client.resolve_target_id("raw_folder_id_01"), "raw_folder_id_01")
+
+        # Verify _exec retries transient 403 userRateLimitExceeded
+        attempts = {"n": 0}
+        class _FakeResp:
+            status = 403
+        class _RateErr(Exception):
+            resp = _FakeResp()
+        def _flaky():
+            attempts["n"] += 1
+            if attempts["n"] < 2:
+                raise _RateErr("userRateLimitExceeded")
+            return {"ok": True}
+        ns["_mig_time"].sleep = lambda _s: None
+        self.assertEqual(client._exec(_FakeReq(_flaky)), {"ok": True})
+        self.assertEqual(attempts["n"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
