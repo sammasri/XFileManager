@@ -1131,6 +1131,38 @@ class _DriveAPIClient:
         self.assertEqual(saved_rc["batches"][0]["dest_root"], "sdrive:Dest/FolderA")
         self.assertEqual(saved_rc["items"][0]["relative_path"], "Sub/a.bin")
 
+        # Cell 1 "Plan and Start" forces fresh Plan and immediately runs Batch #1 (leaving Batch #2 PLANNED)
+        self.assertIn('"Plan and Start"', cell1_src)
+        json_ps = os.path.join(self.tmp.name, "plan_and_start_state.json")
+        ps_stub_cls = '''
+class _DriveAPIClient:
+    def __init__(self, creds_file=None):
+        pass
+    def list_folder(self, fid, include_permissions=False):
+        if fid == "src_ps":
+            return [
+                {"id": "f1", "name": "f1.bin", "mimeType": "application/octet-stream", "size": "10", "md5Checksum": "m1", "parents": ["src_ps"], "trashed": False},
+                {"id": "f2", "name": "f2.bin", "mimeType": "application/octet-stream", "size": "10", "md5Checksum": "m2", "parents": ["src_ps"], "trashed": False},
+            ]
+        return []
+    def copy_file(self, src_id, dst_parent_id, name):
+        m = "m1" if src_id == "f1" else "m2"
+        return {"id": f"dst_{src_id}", "name": name, "mimeType": "application/octet-stream", "size": "10", "md5Checksum": m, "parents": [dst_parent_id], "trashed": False}
+'''
+        c1_ps = (
+            cell1_src.replace('Operation = "Status"', 'Operation = "Plan and Start"')
+            .replace("Batch_Size = 100", "Batch_Size = 1")
+            .replace('Source = ""', 'Source = "src_ps"')
+            .replace('Destination = ""', 'Destination = "dst_ps"')
+            .replace('State_JSON = ""', f'State_JSON = {json.dumps(json_ps)}')
+            .replace("class _DriveAPIClient:", ps_stub_cls + "\nclass _UnusedDriveAPIClient:")
+        )
+        exec(compile(c1_ps, "cell1_plan_and_start.py", "exec"), dict(ns))
+        ps_state = json.loads(Path(json_ps).read_text(encoding="utf-8"))
+        self.assertEqual(len(ps_state["jobs"]), 1)
+        self.assertEqual([b["status"] for b in ps_state["batches"]], ["DONE", "PLANNED"])
+        self.assertEqual(ps_state["jobs"][0]["consistency_report"]["status"], "IN_PROGRESS")
+
 
 if __name__ == "__main__":
     unittest.main()
