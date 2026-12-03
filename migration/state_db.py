@@ -6,10 +6,11 @@ import json
 import os
 import re
 import sqlite3
+import sys
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import json
-from typing import Any, Generator, Iterable, Optional
+from typing import Any, Callable, Generator, Iterable, Optional
 
 VERIFY_MODES = ("checksum", "size", "none")
 BATCH_STATUSES = ("PLANNED", "RUNNING", "VERIFYING", "DONE", "FAILED")
@@ -48,6 +49,90 @@ def format_bytes(num_bytes: int) -> str:
             return f"{val:.2f} {unit}"
         val /= 1024.0
     return f"{val:.2f} B"
+
+
+class ThrottledProgress:
+    """
+    Low-overhead progress reporter throttled by `interval_sec` so large crawls/transfers
+    show steady proof-of-life without output spam or API overhead.
+    """
+
+    def __init__(
+        self,
+        interval_sec: float = 2.0,
+        stream: Any = None,
+        callback: Optional[Callable[[dict[str, Any]], None]] = None,
+        enabled: bool = True,
+    ) -> None:
+        self.interval_sec = max(0.0, float(interval_sec))
+        self.stream = stream if stream is not None else sys.stderr
+        self.callback = callback
+        self.enabled = enabled
+        self.started_at = time.monotonic()
+        self._last_emit = 0.0
+        self.emit_count = 0
+
+    def update(
+        self,
+        phase: str,
+        folders: int = 0,
+        items: int = 0,
+        total_bytes: int = 0,
+        current: str = "",
+        done: Optional[int] = None,
+        total: Optional[int] = None,
+        extra: str = "",
+        force: bool = False,
+    ) -> bool:
+        if not self.enabled:
+            return False
+        now = time.monotonic()
+        if not force and self.emit_count > 0 and (now - self._last_emit) < self.interval_sec:
+            return False
+        self._last_emit = now
+        self.emit_count += 1
+        elapsed = max(0.0, now - self.started_at)
+        rate = items / elapsed if elapsed > 0.1 else 0.0
+        payload = {
+            "phase": phase,
+            "elapsed_sec": round(elapsed, 2),
+            "folders": folders,
+            "items": items,
+            "total_bytes": total_bytes,
+            "total_size_human": format_bytes(total_bytes),
+            "rate_per_sec": round(rate, 1),
+            "current": current,
+            "done": done,
+            "total": total,
+            "extra": extra,
+        }
+        if self.callback is not None:
+            self.callback(payload)
+        else:
+            mins, secs = divmod(int(elapsed), 60)
+            hrs, mins = divmod(mins, 60)
+            t_str = f"{hrs:02d}:{mins:02d}:{secs:02d}"
+            cur_short = (current[:42] + "...") if len(current) > 45 else current
+            if done is not None and total is not None and total > 0:
+                pct = round((done / total) * 100.0, 1)
+                line = f"[{phase}] {t_str} | {done}/{total} ({pct}%) | {format_bytes(total_bytes)}"
+            else:
+                line = f"[{phase}] {t_str} | folders: {folders:,} | items: {items:,} | size: {format_bytes(total_bytes)} | {rate:.1f}/s"
+            if extra:
+                line += f" | {extra}"
+            if cur_short:
+                line += f" | {cur_short}"
+            self.stream.write(line + "\n")
+            self.stream.flush()
+        return True
+
+    def finish(self, summary: str = "") -> None:
+        if self.enabled and self.callback is None and summary:
+            elapsed = max(0.0, time.monotonic() - self.started_at)
+            mins, secs = divmod(int(elapsed), 60)
+            hrs, mins = divmod(mins, 60)
+            self.stream.write(f"[Done {hrs:02d}:{mins:02d}:{secs:02d}] {summary}\n")
+            self.stream.flush()
 
 
 def compute_job_baseline(

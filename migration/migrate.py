@@ -22,6 +22,7 @@ try:
     )
     from .state_db import (
         MigrationStateDB,
+        ThrottledProgress,
         VERIFY_MODES,
         classify_google_doc,
         compute_job_baseline,
@@ -44,6 +45,7 @@ except ImportError:
     )
     from state_db import (
         MigrationStateDB,
+        ThrottledProgress,
         VERIFY_MODES,
         classify_google_doc,
         compute_job_baseline,
@@ -136,6 +138,7 @@ def plan_migration(
     rclone_config: Optional[str] = None,
     drive_client: Optional[DriveAPIClient] = None,
     rclone_runner: Optional[RcloneRunner] = None,
+    progress: Optional[ThrottledProgress] = None,
 ) -> dict[str, Any]:
     """Crawl source, prepare Google Docs/Sheets/Slides + sharing permissions, and create planned batches."""
     resolved_engine = detect_engine(source, dest, engine)
@@ -146,17 +149,27 @@ def plan_migration(
     if resolved_engine == "drive_api":
         client = drive_client or DriveAPIClient.from_credentials(credentials_file)
         if is_local:
-            items = crawl_local_source(source, verify_mode=resolved_mode)
+            items = crawl_local_source(source, verify_mode=resolved_mode, progress=progress)
         else:
             items = crawl_drive_source(
-                client, source, verify_mode=resolved_mode, preserve_sharing=preserve_sharing
+                client, source, verify_mode=resolved_mode, preserve_sharing=preserve_sharing, progress=progress
             )
     else:
         runner = rclone_runner or RcloneRunner(rclone_config=rclone_config)
         if is_local:
-            items = crawl_local_source(source, verify_mode=resolved_mode)
+            items = crawl_local_source(source, verify_mode=resolved_mode, progress=progress)
         else:
+            if progress is not None:
+                progress.update(phase="Preparing (rclone lsjson)", current=source, force=True)
             items = crawl_rclone_source(runner, source, verify_mode=resolved_mode)
+            if progress is not None:
+                progress.update(
+                    phase="Preparing (rclone lsjson)",
+                    items=len(items),
+                    total_bytes=sum(int(i.get("size") or 0) for i in items),
+                    current="complete",
+                    force=True,
+                )
 
     prep = summarize_plan_items(items, resolved_engine, preserve_sharing)
     chunks = split_items_into_batches(
@@ -266,6 +279,7 @@ def execute_batches(
     rclone_config: Optional[str] = None,
     drive_client: Optional[DriveAPIClient] = None,
     rclone_runner: Optional[RcloneRunner] = None,
+    progress: Optional[ThrottledProgress] = None,
 ) -> dict[str, Any]:
     """
     Run/resume batches sequentially, enforcing the Batch Advancement Gate:
@@ -326,6 +340,7 @@ def execute_batches(
                 notify_shared_users=eff_notify_users,
                 resume_dedup=True,
                 dry_run=dry_run,
+                progress=progress,
             )
         else:
             runner = rclone_runner or RcloneRunner(rclone_config=rclone_config)
@@ -393,6 +408,7 @@ def run_migration(
     rclone_config: Optional[str] = None,
     drive_client: Optional[DriveAPIClient] = None,
     rclone_runner: Optional[RcloneRunner] = None,
+    progress: Optional[ThrottledProgress] = None,
 ) -> dict[str, Any]:
     """Plan and execute a migration end-to-end."""
     plan_info = plan_migration(
@@ -412,6 +428,7 @@ def run_migration(
         rclone_config=rclone_config,
         drive_client=drive_client,
         rclone_runner=rclone_runner,
+        progress=progress,
     )
     db = MigrationStateDB(db_path)
     exec_info = execute_batches(
@@ -430,6 +447,7 @@ def run_migration(
         rclone_config=rclone_config,
         drive_client=drive_client,
         rclone_runner=rclone_runner,
+        progress=progress,
     )
     return {"plan": plan_info, "execution": exec_info}
 
@@ -589,6 +607,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    cli_progress = ThrottledProgress(interval_sec=2.0)
 
     if args.command == "plan":
         out = plan_migration(
@@ -604,6 +623,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             notify_shared_users=args.notify_shared_users,
             credentials_file=args.credentials,
             rclone_config=args.rclone_config,
+            progress=cli_progress,
         )
     elif args.command == "run":
         if args.source and args.dest:
@@ -625,6 +645,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 dry_run=args.dry_run,
                 credentials_file=args.credentials,
                 rclone_config=args.rclone_config,
+                progress=cli_progress,
             )
         else:
             db = MigrationStateDB(args.db)
@@ -644,6 +665,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 dry_run=args.dry_run,
                 credentials_file=args.credentials,
                 rclone_config=args.rclone_config,
+                progress=cli_progress,
             )
     elif args.command == "resume":
         db = MigrationStateDB(args.db)
@@ -663,6 +685,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             dry_run=args.dry_run,
             credentials_file=args.credentials,
             rclone_config=args.rclone_config,
+            progress=cli_progress,
         )
     elif args.command == "audit":
         audit_mode = "checksum" if args.verify_mode == "auto" else args.verify_mode

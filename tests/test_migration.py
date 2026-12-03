@@ -24,6 +24,7 @@ from migration.rclone_engine import (
 )
 from migration.state_db import (
     MigrationStateDB,
+    ThrottledProgress,
     parse_size_limit,
     resolve_verify_mode,
     split_items_into_batches,
@@ -920,6 +921,46 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(err_report["error_count"], 1)
         self.assertEqual(err_report["error_files"][0]["name"], "part2.bin")
         self.assertIn("Quota exceeded", err_report["error_files"][0]["error_message"])
+
+    def test_throttled_progress_during_plan_preparation(self) -> None:
+        files = {
+            f"f{i}": {
+                "id": f"f{i}",
+                "name": f"file_{i}.bin",
+                "mimeType": "application/octet-stream",
+                "size": "100",
+                "md5Checksum": f"m{i}",
+                "parents": ["src"],
+                "trashed": False,
+            }
+            for i in range(10)
+        }
+        client = FakeDriveClient(files, {"src": list(files.values()), "dst": []})
+        events: list[dict] = []
+        # High interval ensures intermediate items are throttled while start & end (force=True) emit
+        progress = ThrottledProgress(interval_sec=60.0, callback=events.append)
+
+        migrate.plan_migration(
+            source="src",
+            dest="dst",
+            db_path=self.db_path,
+            engine="drive_api",
+            verify_mode="checksum",
+            drive_client=client,
+            progress=progress,
+        )
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["items"], 0)
+        self.assertEqual(events[-1]["items"], 10)
+        self.assertEqual(events[-1]["total_bytes"], 1000)
+        self.assertEqual(events[-1]["current"], "complete")
+
+        # Verify notebook Cell 0 defines MigProgress and Cell 1/8 wire it
+        nb_path = Path(__file__).resolve().parent.parent / "xfilemanager.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertIn("class MigProgress", "".join(nb["cells"][0]["source"]))
+        self.assertIn("MigProgress", "".join(nb["cells"][1]["source"]))
+        self.assertIn("MigProgress", "".join(nb["cells"][8]["source"]))
 
 
 if __name__ == "__main__":

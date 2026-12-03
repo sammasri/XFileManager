@@ -11,6 +11,7 @@ try:
         FOLDER_MIME_TYPE,
         MigrationStateDB,
         SHORTCUT_MIME_TYPE,
+        ThrottledProgress,
         VERIFY_MODES,
         is_native_google_doc,
     )
@@ -26,6 +27,7 @@ except ImportError:
         FOLDER_MIME_TYPE,
         MigrationStateDB,
         SHORTCUT_MIME_TYPE,
+        ThrottledProgress,
         VERIFY_MODES,
         is_native_google_doc,
     )
@@ -363,14 +365,32 @@ def crawl_drive_source(
     root_folder_id: str,
     verify_mode: str,
     preserve_sharing: bool = True,
+    progress: Optional[ThrottledProgress] = None,
 ) -> list[dict[str, Any]]:
     """
     Recursively crawl a Google Drive / Shared Drive folder into item descriptors.
     Prepares native Google Docs/Sheets/Slides and optionally captures sharing permissions.
     """
     discovered: list[dict[str, Any]] = []
+    folders_scanned = 0
+    total_bytes = 0
+    perm_calls = 0
+
+    if progress is not None:
+        progress.update(phase="Preparing (Drive)", folders=0, items=0, total_bytes=0, current="root", force=True)
 
     def _walk(folder_id: str, rel_prefix: str) -> None:
+        nonlocal folders_scanned, total_bytes, perm_calls
+        folders_scanned += 1
+        if progress is not None:
+            progress.update(
+                phase="Preparing (Drive)",
+                folders=folders_scanned,
+                items=len(discovered),
+                total_bytes=total_bytes,
+                current=rel_prefix or "root",
+                extra=f"perm_calls={perm_calls}" if preserve_sharing else "",
+            )
         try:
             entries = drive_client.list_folder(folder_id, include_permissions=preserve_sharing)
         except TypeError:
@@ -408,6 +428,8 @@ def crawl_drive_source(
             can_copy = caps.get("canCopy", True)
             is_native = is_native_google_doc(mime_type)
             size_val = int(entry["size"]) if entry.get("size") is not None else None
+            if size_val:
+                total_bytes += size_val
             # Under checksum, record source_md5 for binary files; under size/none, skip requirement
             source_md5 = (
                 entry.get("md5Checksum")
@@ -419,6 +441,7 @@ def crawl_drive_source(
             if preserve_sharing:
                 raw_perms = entry.get("permissions")
                 if raw_perms is None and entry.get("shared"):
+                    perm_calls += 1
                     try:
                         raw_perms = drive_client.list_permissions(entry["id"])
                     except Exception:
@@ -443,14 +466,34 @@ def crawl_drive_source(
                     "error_message": err_msg,
                 }
             )
+            if progress is not None:
+                progress.update(
+                    phase="Preparing (Drive)",
+                    folders=folders_scanned,
+                    items=len(discovered),
+                    total_bytes=total_bytes,
+                    current=rel_path,
+                    extra=f"perm_calls={perm_calls}" if preserve_sharing else "",
+                )
 
     _walk(root_folder_id, "")
+    if progress is not None:
+        progress.update(
+            phase="Preparing (Drive)",
+            folders=folders_scanned,
+            items=len(discovered),
+            total_bytes=total_bytes,
+            current="complete",
+            extra=f"perm_calls={perm_calls}" if preserve_sharing else "",
+            force=True,
+        )
     return discovered
 
 
 def crawl_local_source(
     local_root: str,
     verify_mode: str,
+    progress: Optional[ThrottledProgress] = None,
 ) -> list[dict[str, Any]]:
     """
     Crawl a local filesystem directory for local-to-Drive migration.
@@ -458,11 +501,13 @@ def crawl_local_source(
     """
     discovered: list[dict[str, Any]] = []
     root_abs = os.path.abspath(local_root)
+    folders_seen = 0
     if os.path.isfile(root_abs):
         files = [(os.path.dirname(root_abs), os.path.basename(root_abs), root_abs)]
     else:
         files = []
         for dirpath, dirnames, filenames in os.walk(root_abs):
+            folders_seen += 1
             dirnames.sort()
             filenames.sort()
             for fname in filenames:
@@ -470,10 +515,16 @@ def crawl_local_source(
                 rel = os.path.relpath(fpath, root_abs).replace("\\", "/")
                 files.append((dirpath, rel, fpath))
 
-    for dirpath, rel, fpath in files:
+    total_bytes = 0
+    total_files = len(files)
+    if progress is not None:
+        progress.update(phase="Preparing (Local)", folders=folders_seen, items=0, total_bytes=0, done=0, total=total_files, force=True)
+
+    for idx, (dirpath, rel, fpath) in enumerate(files, start=1):
         name = os.path.basename(fpath)
         mime_type = mimetypes.guess_type(fpath)[0] or "application/octet-stream"
         size_val = os.path.getsize(fpath)
+        total_bytes += size_val
         source_md5 = compute_local_md5(fpath) if verify_mode == "checksum" else None
         discovered.append(
             {
@@ -487,6 +538,27 @@ def crawl_local_source(
                 "source_md5": source_md5,
                 "status": "PENDING",
             }
+        )
+        if progress is not None:
+            progress.update(
+                phase="Preparing (Local)",
+                folders=folders_seen,
+                items=idx,
+                total_bytes=total_bytes,
+                current=rel,
+                done=idx,
+                total=total_files,
+            )
+    if progress is not None:
+        progress.update(
+            phase="Preparing (Local)",
+            folders=folders_seen,
+            items=len(discovered),
+            total_bytes=total_bytes,
+            current="complete",
+            done=len(discovered),
+            total=total_files,
+            force=True,
         )
     return discovered
 
@@ -514,6 +586,7 @@ def run_drive_batch(
     notify_shared_users: bool = False,
     resume_dedup: bool = True,
     dry_run: bool = False,
+    progress: Optional[ThrottledProgress] = None,
 ) -> dict[str, Any]:
     """
     Execute or resume a single batch using the Native Drive API v3 path.
@@ -542,8 +615,29 @@ def run_drive_batch(
     failed_count = 0
     permissions_applied = 0
     permissions_failed = 0
+    processed_bytes = 0
+    total_items = len(items)
 
-    for item in items:
+    if progress is not None:
+        progress.update(
+            phase=f"Batch {batch.get('batch_number', batch_id)} ({active_mode})",
+            items=0,
+            total_bytes=0,
+            done=0,
+            total=total_items,
+            force=True,
+        )
+
+    for idx, item in enumerate(items, start=1):
+        if progress is not None:
+            progress.update(
+                phase=f"Batch {batch.get('batch_number', batch_id)} ({active_mode})",
+                items=idx - 1,
+                total_bytes=processed_bytes,
+                current=item.get("relative_path", ""),
+                done=idx - 1,
+                total=total_items,
+            )
         if item["status"] == "MANUAL_REVIEW":
             continue
         if item["status"] == "VERIFIED" or (item["status"] == "COPIED_UNVERIFIED" and active_mode == "none"):
@@ -618,6 +712,7 @@ def run_drive_batch(
                     clear_permissions_error=(p_err is None),
                     clear_error=True,
                 )
+                processed_bytes += int(item.get("size") or 0)
                 continue
 
         if dry_run:
@@ -722,6 +817,8 @@ def run_drive_batch(
                 dest_parent_id=dest_parent_id,
                 error_message=str(exc),
             )
+        else:
+            processed_bytes += int(item.get("size") or 0)
 
     if dry_run:
         db.update_batch_status(batch_id, "PLANNED")
