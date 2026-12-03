@@ -962,6 +962,82 @@ class MigrationTests(unittest.TestCase):
         self.assertIn("MigProgress", "".join(nb["cells"][1]["source"]))
         self.assertIn("MigProgress", "".join(nb["cells"][8]["source"]))
 
+    def test_same_cell_auto_resume_hidden_ids_and_download_link(self) -> None:
+        nb_path = Path(__file__).resolve().parent.parent / "xfilemanager.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        cell0_src = "".join(nb["cells"][0]["source"])
+        cell1_src = "".join(nb["cells"][1]["source"])
+        cell8_src = "".join(nb["cells"][8]["source"])
+
+        # Batch_ID and Job_ID must NOT appear as #@param widgets in Cell 1 or Cell 8
+        for src in (cell1_src, cell8_src):
+            self.assertNotIn("Batch_ID = 0 #@param", src)
+            self.assertNotIn("Job_ID = 0 #@param", src)
+            self.assertNotIn("Download_After_Batch", src)
+            self.assertIn("find_resumable_job", src)
+            self.assertIn("render_migration_json_link", src)
+            self.assertIn("[Verification]", src)
+
+        # Build shared Cell 0 namespace and simulate a pre-existing 2-batch job in JSON
+        shared_start = cell0_src.index("# ---- Shared Migration Constants & Helpers")
+        shared_end = cell0_src.index("# Assuming these helper functions/regexes exist in your environment")
+        shared_defs = cell0_src[shared_start:shared_end].split("migration_job_state = None")[0]
+
+        json_path = os.path.join(self.tmp.name, "same_cell_state.json")
+        auto_downloads = []
+
+        class _FakeColabFiles:
+            def download(self, p):
+                auto_downloads.append(p)
+
+        ns = {
+            "os": os,
+            "re": __import__("re"),
+            "json": json,
+            "hashlib": __import__("hashlib"),
+            "mimetypes": __import__("mimetypes"),
+            "subprocess": __import__("subprocess"),
+            "tempfile": __import__("tempfile"),
+            "datetime": __import__("datetime").datetime,
+            "timezone": __import__("datetime").timezone,
+            "colab_files": _FakeColabFiles(),
+            "Migration_JSON_Path": json_path,
+        }
+        exec(compile(shared_defs, "cell0_shared.py", "exec"), ns)
+
+        state = ns["JsonMigrationState"](json_path)
+        item1 = {"relative_path": "a.bin", "name": "a.bin", "mime_type": "application/octet-stream", "source_id": "s1", "dest_id": "d1", "size": 100, "source_md5": "m1", "dest_md5": "m1", "verified_method": "checksum", "status": "VERIFIED"}
+        item2 = {"relative_path": "b.bin", "name": "b.bin", "mime_type": "application/octet-stream", "source_id": "s2", "dest_id": "d2", "size": 200, "source_md5": "m2", "dest_md5": "m2", "verified_method": "checksum", "status": "VERIFIED"}
+        baseline = ns["compute_job_baseline"]([item1, item2], total_batches=2)
+        jid = state.create_job("src_id", "dst_id", "drive_api", "checksum", options={"verify_mode": "checksum", "baseline": baseline})
+        b1 = state.create_batch(jid, 1, "drive_api", "checksum", "src_id", "dst_id", status="DONE")
+        state.add_items(b1, [item1])
+        b2 = state.create_batch(jid, 2, "drive_api", "checksum", "src_id", "dst_id", status="PLANNED")
+        state.add_items(b2, [item2])
+
+        # find_resumable_job must find the existing job even when Source & Destination are still filled in
+        found = ns["find_resumable_job"](state, "drive_api", source="src_id", dest="dst_id")
+        self.assertIsNotNone(found)
+        self.assertEqual(found["id"], jid)
+
+        # Executing Cell 1 in Run Next Batch with Source & Destination still filled must NOT re-plan a 2nd job
+        cell1_mod = cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"').replace('Source = ""', 'Source = "src_id"').replace('Destination = ""', 'Destination = "dst_id"')
+        # Stub _DriveAPIClient in cell1_mod so it runs cleanly without googleapiclient installed locally
+        stub_cls = '''
+class _DriveAPIClient:
+    def __init__(self, creds_file=None):
+        pass
+'''
+        cell1_mod = cell1_mod.replace("class _DriveAPIClient:", "class _UnusedDriveAPIClient:") + "\n"
+        cell1_mod = cell1_mod.replace("class _UnusedDriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")
+        exec(compile(cell1_mod, "cell1_resume.py", "exec"), dict(ns))
+
+        reloaded = json.loads(Path(json_path).read_text(encoding="utf-8"))
+        # Still only 1 job (no duplicate re-crawl), Batch 2 completed, and zero automatic browser downloads
+        self.assertEqual(len(reloaded["jobs"]), 1)
+        self.assertEqual(reloaded["jobs"][0]["consistency_report"]["status"], "CONSISTENT_COMPLETE")
+        self.assertEqual(len(auto_downloads), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
