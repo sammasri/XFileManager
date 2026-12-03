@@ -1222,31 +1222,57 @@ class _DriveAPIClient:
             def list(self, q="", fields="", pageSize=10, pageToken=None, supportsAllDrives=True, includeItemsFromAllDrives=True):
                 def _run():
                     self.calls += 1
-                    if "'root' in parents" in q and "ملفات غراس الخير" in q:
-                        return {"files": [{"id": "1ArabicFolderId", "name": "ملفات غراس الخير", "mimeType": "application/vnd.google-apps.folder"}]}
+                    if "'root' in parents" in q and "name =" not in q:
+                        return {
+                            "files": [
+                                {
+                                    "id": "sc_arabic",
+                                    "name": "ملفات غراس الخير\u200f ",
+                                    "mimeType": "application/vnd.google-apps.shortcut",
+                                    "shortcutDetails": {"targetId": "1ArabicFolderId", "targetMimeType": "application/vnd.google-apps.folder"},
+                                },
+                                {"id": "other_1", "name": "OtherFolder", "mimeType": "application/vnd.google-apps.folder"},
+                            ]
+                        }
+                    if "sharedWithMe = true" in q:
+                        return {"files": [{"id": "1SharedMeId", "name": "SharedOnly", "mimeType": "application/vnd.google-apps.folder"}]}
                     if "'0ADrive123' in parents" in q and "2026" in q:
                         return {"files": [{"id": "1Sub2026Id", "name": "2026", "mimeType": "application/vnd.google-apps.folder"}]}
                     return {"files": []}
                 return _FakeReq(_run)
 
+        class _FakeAboutApi:
+            def get(self, fields=""):
+                return _FakeReq(lambda: {"user": {"emailAddress": "tester@example.com"}})
+
         class _FakeSvc:
             def __init__(self):
                 self._files = _FakeFilesApi()
                 self._drives = _FakeDrivesApi()
+                self._about = _FakeAboutApi()
             def files(self):
                 return self._files
             def drives(self):
                 return self._drives
+            def about(self):
+                return self._about
 
         client = object.__new__(ns["_DriveAPIClient"])
         client.svc = _FakeSvc()
         client._fcache = {}
 
+        # Resolves shortcut even with RTL mark + trailing space via Unicode normalization
         self.assertEqual(client.resolve_target_id("/content/drive/MyDrive/ملفات غراس الخير"), "1ArabicFolderId")
+        # Falls back to Shared with me when not under MyDrive root
+        self.assertEqual(client.resolve_target_id("/content/drive/MyDrive/SharedOnly"), "1SharedMeId")
         self.assertEqual(client.resolve_target_id("/content/drive/MyDrive"), "root")
         self.assertEqual(client.resolve_target_id("/content/drive/Shareddrives/Team Archive/2026"), "1Sub2026Id")
         self.assertEqual(client.resolve_target_id("https://drive.google.com/drive/folders/1XYZ789"), "1XYZ789")
         self.assertEqual(client.resolve_target_id("raw_folder_id_01"), "raw_folder_id_01")
+        with self.assertRaises(ValueError) as ctx:
+            client.resolve_target_id("/content/drive/MyDrive/NoSuchFolder")
+        self.assertIn("tester@example.com", str(ctx.exception))
+        self.assertIn("OtherFolder", str(ctx.exception))
 
         # Verify _exec retries transient 403 userRateLimitExceeded
         attempts = {"n": 0}
