@@ -1,0 +1,462 @@
+"""CLI and programmatic orchestrator for Google Drive / Shared Drive migrations."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from typing import Any, Optional
+
+try:
+    from .drive_engine import (
+        DriveAPIClient,
+        crawl_drive_source,
+        crawl_local_source,
+        run_drive_batch,
+    )
+    from .rclone_engine import (
+        RcloneRunner,
+        crawl_rclone_source,
+        is_remote_path,
+        run_rclone_batch,
+    )
+    from .state_db import MigrationStateDB, VERIFY_MODES, resolve_verify_mode
+    from .verifier import verify_drive_batch, verify_rclone_batch
+except ImportError:
+    from drive_engine import (
+        DriveAPIClient,
+        crawl_drive_source,
+        crawl_local_source,
+        run_drive_batch,
+    )
+    from rclone_engine import (
+        RcloneRunner,
+        crawl_rclone_source,
+        is_remote_path,
+        run_rclone_batch,
+    )
+    from state_db import MigrationStateDB, VERIFY_MODES, resolve_verify_mode
+    from verifier import verify_drive_batch, verify_rclone_batch
+
+
+def detect_engine(source: str, dest: str, engine: str = "auto") -> str:
+    """Resolve execution engine ('drive_api' or 'rclone')."""
+    if engine and engine != "auto":
+        if engine not in ("drive_api", "rclone"):
+            raise ValueError(f"Unsupported engine '{engine}'. Choose 'auto', 'drive_api', or 'rclone'.")
+        return engine
+    if is_remote_path(source) or is_remote_path(dest):
+        return "rclone"
+    return "drive_api"
+
+
+def chunk_items(items: list[dict[str, Any]], batch_size: int) -> list[list[dict[str, Any]]]:
+    if batch_size <= 0:
+        raise ValueError("batch_size must be > 0")
+    return [items[i : i + batch_size] for i in range(0, len(items), batch_size)]
+
+
+def plan_migration(
+    source: str,
+    dest: str,
+    db_path: str = "migration_state.db",
+    engine: str = "auto",
+    verify_mode: str = "auto",
+    batch_size: int = 100,
+    credentials_file: Optional[str] = None,
+    rclone_config: Optional[str] = None,
+    drive_client: Optional[DriveAPIClient] = None,
+    rclone_runner: Optional[RcloneRunner] = None,
+) -> dict[str, Any]:
+    """Crawl source and create a planned job and batches in SQLite."""
+    resolved_engine = detect_engine(source, dest, engine)
+    is_local = os.path.exists(source) and not is_remote_path(source)
+    resolved_mode = resolve_verify_mode(verify_mode, is_local_source=is_local)
+
+    db = MigrationStateDB(db_path)
+    if resolved_engine == "drive_api":
+        client = drive_client or DriveAPIClient.from_credentials(credentials_file)
+        if is_local:
+            items = crawl_local_source(source, verify_mode=resolved_mode)
+        else:
+            items = crawl_drive_source(client, source, verify_mode=resolved_mode)
+    else:
+        runner = rclone_runner or RcloneRunner(rclone_config=rclone_config)
+        if is_local:
+            items = crawl_local_source(source, verify_mode=resolved_mode)
+        else:
+            items = crawl_rclone_source(runner, source, verify_mode=resolved_mode)
+
+    job_id = db.create_job(
+        source_root=source,
+        dest_root=dest,
+        engine=resolved_engine,
+        verify_mode=resolved_mode,
+        is_local_source=is_local,
+    )
+
+    batches_created: list[int] = []
+    for idx, chunk in enumerate(chunk_items(items, batch_size), start=1):
+        bid = db.create_batch(
+            job_id=job_id,
+            batch_number=idx,
+            engine=resolved_engine,
+            verify_mode=resolved_mode,
+            source_root=source,
+            dest_root=dest,
+            status="PLANNED",
+        )
+        db.add_items(bid, chunk)
+        batches_created.append(bid)
+
+    return {
+        "job_id": job_id,
+        "engine": resolved_engine,
+        "verify_mode": resolved_mode,
+        "total_items": len(items),
+        "batch_ids": batches_created,
+    }
+
+
+def execute_batches(
+    db: MigrationStateDB,
+    job_id: Optional[int] = None,
+    verify_mode: Optional[str] = None,
+    strict_post_batch: bool = False,
+    drive_server_side: bool = True,
+    dry_run: bool = False,
+    credentials_file: Optional[str] = None,
+    rclone_config: Optional[str] = None,
+    drive_client: Optional[DriveAPIClient] = None,
+    rclone_runner: Optional[RcloneRunner] = None,
+) -> dict[str, Any]:
+    """
+    Run/resume batches sequentially, enforcing the Batch Advancement Gate:
+    batch_N+1 starts only after batch_N reaches DONE.
+    """
+    target_job_id = job_id
+    if target_job_id is None:
+        latest = db.get_latest_job()
+        if not latest:
+            raise ValueError("No migration jobs found in state database.")
+        target_job_id = latest["id"]
+
+    job = db.get_job(target_job_id)
+    if not job:
+        raise ValueError(f"Job {target_job_id} not found.")
+
+    batches = db.list_batches(job_id=target_job_id)
+    results: list[dict[str, Any]] = []
+    halted_at_batch: Optional[int] = None
+
+    for batch in batches:
+        if batch["status"] == "DONE":
+            ok, _ = db.can_advance_batch(batch["id"])
+            if ok:
+                continue
+
+        active_mode = verify_mode or batch["verify_mode"]
+        engine = batch["engine"]
+        if engine == "drive_api":
+            client = drive_client or DriveAPIClient.from_credentials(credentials_file)
+            res = run_drive_batch(
+                db=db,
+                drive_client=client,
+                batch_id=batch["id"],
+                dest_root_id=batch["dest_root"] or job["dest_root"],
+                verify_mode=active_mode,
+                strict_post_batch=strict_post_batch,
+                resume_dedup=True,
+                dry_run=dry_run,
+            )
+        else:
+            runner = rclone_runner or RcloneRunner(rclone_config=rclone_config)
+            res = run_rclone_batch(
+                db=db,
+                runner=runner,
+                batch_id=batch["id"],
+                source_root=batch["source_root"] or job["source_root"],
+                dest_root=batch["dest_root"] or job["dest_root"],
+                verify_mode=active_mode,
+                strict_post_batch=strict_post_batch,
+                drive_server_side=drive_server_side,
+                resume_dedup=True,
+                dry_run=dry_run,
+            )
+        results.append(res)
+
+        if dry_run:
+            continue
+
+        can_advance, reason = db.can_advance_batch(batch["id"])
+        if not can_advance:
+            halted_at_batch = batch["id"]
+            results[-1]["gate_blocked_reason"] = reason
+            break
+
+    return {
+        "job_id": target_job_id,
+        "batches_processed": results,
+        "halted_at_batch": halted_at_batch,
+    }
+
+
+def run_migration(
+    source: str,
+    dest: str,
+    db_path: str = "migration_state.db",
+    engine: str = "auto",
+    verify_mode: str = "auto",
+    batch_size: int = 100,
+    strict_post_batch: bool = False,
+    drive_server_side: bool = True,
+    dry_run: bool = False,
+    credentials_file: Optional[str] = None,
+    rclone_config: Optional[str] = None,
+    drive_client: Optional[DriveAPIClient] = None,
+    rclone_runner: Optional[RcloneRunner] = None,
+) -> dict[str, Any]:
+    """Plan and execute a migration end-to-end."""
+    plan_info = plan_migration(
+        source=source,
+        dest=dest,
+        db_path=db_path,
+        engine=engine,
+        verify_mode=verify_mode,
+        batch_size=batch_size,
+        credentials_file=credentials_file,
+        rclone_config=rclone_config,
+        drive_client=drive_client,
+        rclone_runner=rclone_runner,
+    )
+    db = MigrationStateDB(db_path)
+    exec_info = execute_batches(
+        db=db,
+        job_id=plan_info["job_id"],
+        verify_mode=plan_info["verify_mode"],
+        strict_post_batch=strict_post_batch,
+        drive_server_side=drive_server_side,
+        dry_run=dry_run,
+        credentials_file=credentials_file,
+        rclone_config=rclone_config,
+        drive_client=drive_client,
+        rclone_runner=rclone_runner,
+    )
+    return {"plan": plan_info, "execution": exec_info}
+
+
+def audit_batches(
+    db_path: str = "migration_state.db",
+    batch_id: Optional[int] = None,
+    job_id: Optional[int] = None,
+    all_unverified: bool = False,
+    verify_mode: str = "checksum",
+    use_folder_list: bool = False,
+    drive_server_side: bool = True,
+    credentials_file: Optional[str] = None,
+    rclone_config: Optional[str] = None,
+    drive_client: Optional[DriveAPIClient] = None,
+    rclone_runner: Optional[RcloneRunner] = None,
+) -> dict[str, Any]:
+    """
+    Standalone deferred audit command:
+    Upgrades COPIED_UNVERIFIED (or failed/copied) batches to VERIFIED without blocking active transfers.
+    """
+    if verify_mode not in VERIFY_MODES or verify_mode == "none":
+        raise ValueError("Audit --verify-mode must be 'checksum' or 'size'.")
+
+    db = MigrationStateDB(db_path)
+    target_batches: list[dict[str, Any]] = []
+    if batch_id is not None:
+        b = db.get_batch(batch_id)
+        if not b:
+            raise ValueError(f"Batch {batch_id} not found.")
+        target_batches = [b]
+    elif all_unverified:
+        unverified = db.get_unverified_items()
+        seen_ids = sorted({it["batch_id"] for it in unverified})
+        target_batches = [b for bid in seen_ids if (b := db.get_batch(bid)) is not None]
+    else:
+        target_batches = db.list_batches(job_id=job_id)
+
+    audit_results: list[dict[str, Any]] = []
+    for batch in target_batches:
+        if batch["engine"] == "drive_api":
+            client = drive_client or DriveAPIClient.from_credentials(credentials_file)
+            res = verify_drive_batch(
+                db=db,
+                drive_client=client,
+                batch_id=batch["id"],
+                verify_mode=verify_mode,
+                is_audit=True,
+                use_folder_list=use_folder_list,
+            )
+        else:
+            runner = rclone_runner or RcloneRunner(rclone_config=rclone_config)
+            res = verify_rclone_batch(
+                db=db,
+                rclone_runner=runner,
+                batch_id=batch["id"],
+                source_root=batch["source_root"],
+                dest_root=batch["dest_root"],
+                verify_mode=verify_mode,
+                is_audit=True,
+                drive_server_side=drive_server_side,
+            )
+        audit_results.append(res)
+
+    return {"verify_mode": verify_mode, "audited_batches": audit_results}
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Google Drive / Shared Drive & rclone batch migration manager"
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def _add_common_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--db", default="migration_state.db", help="Path to SQLite state DB")
+        p.add_argument(
+            "--verify-mode",
+            default="auto",
+            choices=["auto", "checksum", "size", "none"],
+            help="Verification mode (default: auto -> checksum for Drive-to-Drive, size for local-to-Drive)",
+        )
+        p.add_argument("--credentials", default=None, help="Google Service Account or OAuth JSON path")
+        p.add_argument("--rclone-config", default=None, help="Path to rclone.conf")
+
+    p_plan = sub.add_parser("plan", help="Crawl source and plan batches into SQLite")
+    _add_common_flags(p_plan)
+    p_plan.add_argument("--source", required=True, help="Source Drive folder ID, local path, or rclone remote:path")
+    p_plan.add_argument("--dest", required=True, help="Destination Shared Drive/folder ID or rclone remote:path")
+    p_plan.add_argument("--engine", default="auto", choices=["auto", "drive_api", "rclone"])
+    p_plan.add_argument("--batch-size", type=int, default=100)
+
+    p_run = sub.add_parser("run", help="Plan (if --source/--dest given) and execute batches")
+    _add_common_flags(p_run)
+    p_run.add_argument("--source", default=None)
+    p_run.add_argument("--dest", default=None)
+    p_run.add_argument("--job-id", type=int, default=None)
+    p_run.add_argument("--engine", default="auto", choices=["auto", "drive_api", "rclone"])
+    p_run.add_argument("--batch-size", type=int, default=100)
+    p_run.add_argument("--strict-post-batch", action="store_true")
+    p_run.add_argument("--no-server-side", action="store_true")
+    p_run.add_argument("--dry-run", action="store_true")
+
+    p_resume = sub.add_parser("resume", help="Resume an interrupted job with pre-copy deduplication")
+    _add_common_flags(p_resume)
+    p_resume.add_argument("--job-id", type=int, default=None)
+    p_resume.add_argument("--strict-post-batch", action="store_true")
+    p_resume.add_argument("--no-server-side", action="store_true")
+    p_resume.add_argument("--dry-run", action="store_true")
+
+    p_audit = sub.add_parser("audit", help="Deferred verification of COPIED_UNVERIFIED batches")
+    _add_common_flags(p_audit)
+    p_audit.add_argument("--batch-id", type=int, default=None)
+    p_audit.add_argument("--job-id", type=int, default=None)
+    p_audit.add_argument("--all-unverified", action="store_true")
+    p_audit.add_argument("--use-folder-list", action="store_true")
+    p_audit.add_argument("--no-server-side", action="store_true")
+
+    p_status = sub.add_parser("status", help="Show job, batch, and item verification summary")
+    p_status.add_argument("--db", default="migration_state.db")
+    p_status.add_argument("--job-id", type=int, default=None)
+
+    p_export = sub.add_parser("export-json", help="Export SQLite state to JSON for Colab notebook")
+    p_export.add_argument("--db", default="migration_state.db")
+    p_export.add_argument("--out", default="migration_state.json")
+    p_export.add_argument("--job-id", type=int, default=None)
+
+    p_import = sub.add_parser("import-json", help="Import JSON state from Colab into SQLite")
+    p_import.add_argument("--db", default="migration_state.db")
+    p_import.add_argument("--in", dest="json_in", required=True)
+    p_import.add_argument("--replace", action="store_true")
+
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "plan":
+        out = plan_migration(
+            source=args.source,
+            dest=args.dest,
+            db_path=args.db,
+            engine=args.engine,
+            verify_mode=args.verify_mode,
+            batch_size=args.batch_size,
+            credentials_file=args.credentials,
+            rclone_config=args.rclone_config,
+        )
+    elif args.command == "run":
+        if args.source and args.dest:
+            out = run_migration(
+                source=args.source,
+                dest=args.dest,
+                db_path=args.db,
+                engine=args.engine,
+                verify_mode=args.verify_mode,
+                batch_size=args.batch_size,
+                strict_post_batch=args.strict_post_batch,
+                drive_server_side=not args.no_server_side,
+                dry_run=args.dry_run,
+                credentials_file=args.credentials,
+                rclone_config=args.rclone_config,
+            )
+        else:
+            db = MigrationStateDB(args.db)
+            override_mode = None if args.verify_mode == "auto" else args.verify_mode
+            out = execute_batches(
+                db=db,
+                job_id=args.job_id,
+                verify_mode=override_mode,
+                strict_post_batch=args.strict_post_batch,
+                drive_server_side=not args.no_server_side,
+                dry_run=args.dry_run,
+                credentials_file=args.credentials,
+                rclone_config=args.rclone_config,
+            )
+    elif args.command == "resume":
+        db = MigrationStateDB(args.db)
+        override_mode = None if args.verify_mode == "auto" else args.verify_mode
+        out = execute_batches(
+            db=db,
+            job_id=args.job_id,
+            verify_mode=override_mode,
+            strict_post_batch=args.strict_post_batch,
+            drive_server_side=not args.no_server_side,
+            dry_run=args.dry_run,
+            credentials_file=args.credentials,
+            rclone_config=args.rclone_config,
+        )
+    elif args.command == "audit":
+        audit_mode = "checksum" if args.verify_mode == "auto" else args.verify_mode
+        out = audit_batches(
+            db_path=args.db,
+            batch_id=args.batch_id,
+            job_id=args.job_id,
+            all_unverified=args.all_unverified,
+            verify_mode=audit_mode,
+            use_folder_list=args.use_folder_list,
+            drive_server_side=not args.no_server_side,
+            credentials_file=args.credentials,
+            rclone_config=args.rclone_config,
+        )
+    elif args.command == "export-json":
+        db = MigrationStateDB(args.db)
+        out = db.export_to_json(json_path=args.out, job_id=args.job_id)
+    elif args.command == "import-json":
+        db = MigrationStateDB(args.db)
+        out = db.import_from_json(json_path=args.json_in, replace=args.replace)
+    else:  # status
+        db = MigrationStateDB(args.db)
+        out = db.get_summary(job_id=args.job_id)
+
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,633 @@
+"""SQLite state persistence for Google Drive / Shared Drive migrations."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+from typing import Any, Generator, Iterable, Optional
+
+VERIFY_MODES = ("checksum", "size", "none")
+BATCH_STATUSES = ("PLANNED", "RUNNING", "VERIFYING", "DONE", "FAILED")
+ITEM_STATUSES = (
+    "PENDING",
+    "COPIED",
+    "VERIFIED",
+    "COPIED_UNVERIFIED",
+    "FAILED",
+    "MANUAL_REVIEW",
+)
+VERIFIED_METHODS = ("checksum", "size", "metadata_only", "skipped")
+
+NATIVE_GOOGLE_MIME_PREFIX = "application/vnd.google-apps."
+FOLDER_MIME_TYPE = "application/vnd.google-apps.folder"
+SHORTCUT_MIME_TYPE = "application/vnd.google-apps.shortcut"
+
+
+def utc_now() -> str:
+    """Return current UTC timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+def is_native_google_doc(mime_type: Optional[str]) -> bool:
+    """Return True if mime_type represents a copyable native Google Workspace document."""
+    if not mime_type:
+        return False
+    return (
+        mime_type.startswith(NATIVE_GOOGLE_MIME_PREFIX)
+        and mime_type not in (FOLDER_MIME_TYPE, SHORTCUT_MIME_TYPE)
+    )
+
+
+def resolve_verify_mode(
+    verify_mode: Optional[str], is_local_source: bool = False
+) -> str:
+    """Resolve default verification mode ('checksum' for Drive-to-Drive, 'size' for local-to-Drive)."""
+    if not verify_mode or verify_mode.strip().lower() == "auto":
+        return "size" if is_local_source else "checksum"
+    normalized = verify_mode.strip().lower()
+    if normalized not in VERIFY_MODES:
+        raise ValueError(
+            f"Invalid verify_mode '{verify_mode}'. Must be one of {VERIFY_MODES} or 'auto'."
+        )
+    return normalized
+
+
+class MigrationStateDB:
+    """Thread-safe / WAL-enabled SQLite wrapper for migration jobs, batches, and items."""
+
+    def __init__(self, db_path: str = "migration_state.db") -> None:
+        self.db_path = db_path
+        parent = os.path.dirname(os.path.abspath(db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._init_schema()
+
+    @contextmanager
+    def connect(self) -> Generator[sqlite3.Connection, None, None]:
+        """Open a WAL-mode SQLite connection, commit/rollback, and close on exit."""
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    def _ensure_column(
+        self, conn: sqlite3.Connection, table: str, column: str, definition: str
+    ) -> None:
+        existing = {
+            row["name"]
+            for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    def _init_schema(self) -> None:
+        with self.connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_root TEXT NOT NULL,
+                    dest_root TEXT NOT NULL,
+                    engine TEXT NOT NULL,
+                    verify_mode TEXT NOT NULL CHECK (verify_mode IN ('checksum', 'size', 'none')),
+                    is_local_source INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS batches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id INTEGER REFERENCES jobs(id),
+                    batch_number INTEGER NOT NULL,
+                    engine TEXT NOT NULL DEFAULT 'drive_api',
+                    verify_mode TEXT NOT NULL CHECK (verify_mode IN ('checksum', 'size', 'none')),
+                    status TEXT NOT NULL CHECK (status IN ('PLANNED', 'RUNNING', 'VERIFYING', 'DONE', 'FAILED')),
+                    source_root TEXT,
+                    dest_root TEXT,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    batch_id INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+                    relative_path TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    mime_type TEXT,
+                    is_native_doc INTEGER NOT NULL DEFAULT 0,
+                    source_id TEXT,
+                    source_parent_id TEXT,
+                    dest_id TEXT,
+                    dest_parent_id TEXT,
+                    size INTEGER,
+                    source_md5 TEXT,
+                    dest_md5 TEXT,
+                    verified_method TEXT CHECK (
+                        verified_method IS NULL OR
+                        verified_method IN ('checksum', 'size', 'metadata_only', 'skipped')
+                    ),
+                    status TEXT NOT NULL CHECK (
+                        status IN ('PENDING', 'COPIED', 'VERIFIED', 'COPIED_UNVERIFIED', 'FAILED', 'MANUAL_REVIEW')
+                    ),
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_items_batch_status ON items(batch_id, status);
+                CREATE INDEX IF NOT EXISTS idx_items_status ON items(status);
+                CREATE INDEX IF NOT EXISTS idx_batches_job_num ON batches(job_id, batch_number);
+                """
+            )
+            # Backfill columns if migrating an older database
+            self._ensure_column(
+                conn, "batches", "verify_mode", "TEXT NOT NULL DEFAULT 'checksum'"
+            )
+            self._ensure_column(conn, "batches", "engine", "TEXT NOT NULL DEFAULT 'drive_api'")
+            self._ensure_column(conn, "batches", "source_root", "TEXT")
+            self._ensure_column(conn, "batches", "dest_root", "TEXT")
+            self._ensure_column(conn, "batches", "error_message", "TEXT")
+            self._ensure_column(conn, "items", "source_md5", "TEXT")
+            self._ensure_column(conn, "items", "dest_md5", "TEXT")
+            self._ensure_column(conn, "items", "verified_method", "TEXT")
+            self._ensure_column(conn, "items", "is_native_doc", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "items", "error_message", "TEXT")
+
+    def create_job(
+        self,
+        source_root: str,
+        dest_root: str,
+        engine: str,
+        verify_mode: str,
+        is_local_source: bool = False,
+    ) -> int:
+        if verify_mode not in VERIFY_MODES:
+            raise ValueError(f"Unsupported verify_mode: {verify_mode}")
+        now = utc_now()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO jobs (source_root, dest_root, engine, verify_mode, is_local_source, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (source_root, dest_root, engine, verify_mode, int(is_local_source), now, now),
+            )
+            return int(cur.lastrowid)
+
+    def get_job(self, job_id: int) -> Optional[dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_latest_job(self) -> Optional[dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 1").fetchone()
+            return dict(row) if row else None
+
+    def create_batch(
+        self,
+        job_id: Optional[int],
+        batch_number: int,
+        engine: str,
+        verify_mode: str,
+        source_root: str = "",
+        dest_root: str = "",
+        status: str = "PLANNED",
+    ) -> int:
+        if verify_mode not in VERIFY_MODES:
+            raise ValueError(f"Unsupported verify_mode: {verify_mode}")
+        if status not in BATCH_STATUSES:
+            raise ValueError(f"Unsupported batch status: {status}")
+        now = utc_now()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO batches (job_id, batch_number, engine, verify_mode, status, source_root, dest_root, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (job_id, batch_number, engine, verify_mode, status, source_root, dest_root, now, now),
+            )
+            return int(cur.lastrowid)
+
+    def get_batch(self, batch_id: int) -> Optional[dict[str, Any]]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM batches WHERE id = ?", (batch_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_batches(
+        self, job_id: Optional[int] = None, status: Optional[str] = None
+    ) -> list[dict[str, Any]]:
+        clauses = []
+        params: list[Any] = []
+        if job_id is not None:
+            clauses.append("job_id = ?")
+            params.append(job_id)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM batches {where} ORDER BY batch_number ASC, id ASC",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_batch_status(
+        self,
+        batch_id: int,
+        status: str,
+        error_message: Optional[str] = None,
+        verify_mode: Optional[str] = None,
+    ) -> None:
+        if status not in BATCH_STATUSES:
+            raise ValueError(f"Unsupported batch status: {status}")
+        if verify_mode is not None and verify_mode not in VERIFY_MODES:
+            raise ValueError(f"Unsupported verify_mode: {verify_mode}")
+        now = utc_now()
+        with self.connect() as conn:
+            if verify_mode is not None:
+                conn.execute(
+                    """
+                    UPDATE batches
+                    SET status = ?, error_message = ?, verify_mode = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, error_message, verify_mode, now, batch_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE batches
+                    SET status = ?, error_message = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (status, error_message, now, batch_id),
+                )
+
+    def add_items(self, batch_id: int, items: Iterable[dict[str, Any]]) -> list[int]:
+        now = utc_now()
+        inserted_ids: list[int] = []
+        with self.connect() as conn:
+            for item in items:
+                status = item.get("status", "PENDING")
+                if status not in ITEM_STATUSES:
+                    raise ValueError(f"Unsupported item status: {status}")
+                verified_method = item.get("verified_method")
+                if verified_method is not None and verified_method not in VERIFIED_METHODS:
+                    raise ValueError(f"Unsupported verified_method: {verified_method}")
+                mime_type = item.get("mime_type")
+                is_native = int(
+                    item.get("is_native_doc", is_native_google_doc(mime_type))
+                )
+                cur = conn.execute(
+                    """
+                    INSERT INTO items (
+                        batch_id, relative_path, name, mime_type, is_native_doc,
+                        source_id, source_parent_id, dest_id, dest_parent_id,
+                        size, source_md5, dest_md5, verified_method, status,
+                        error_message, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        batch_id,
+                        item["relative_path"],
+                        item["name"],
+                        mime_type,
+                        is_native,
+                        item.get("source_id"),
+                        item.get("source_parent_id"),
+                        item.get("dest_id"),
+                        item.get("dest_parent_id"),
+                        item.get("size"),
+                        item.get("source_md5"),
+                        item.get("dest_md5"),
+                        verified_method,
+                        status,
+                        item.get("error_message"),
+                        now,
+                        now,
+                    ),
+                )
+                inserted_ids.append(int(cur.lastrowid))
+        return inserted_ids
+
+    def get_batch_items(
+        self, batch_id: int, statuses: Optional[Iterable[str]] = None
+    ) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if statuses:
+                status_list = list(statuses)
+                placeholders = ",".join("?" for _ in status_list)
+                rows = conn.execute(
+                    f"SELECT * FROM items WHERE batch_id = ? AND status IN ({placeholders}) ORDER BY id ASC",
+                    [batch_id, *status_list],
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM items WHERE batch_id = ? ORDER BY id ASC",
+                    (batch_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_unverified_items(self, batch_id: Optional[int] = None) -> list[dict[str, Any]]:
+        """Return items with status = 'COPIED_UNVERIFIED' (optionally scoped to a batch)."""
+        with self.connect() as conn:
+            if batch_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM items WHERE batch_id = ? AND status = 'COPIED_UNVERIFIED' ORDER BY id ASC",
+                    (batch_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM items WHERE status = 'COPIED_UNVERIFIED' ORDER BY batch_id ASC, id ASC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_item_result(
+        self,
+        item_id: int,
+        status: str,
+        dest_id: Optional[str] = None,
+        dest_parent_id: Optional[str] = None,
+        dest_md5: Optional[str] = None,
+        source_md5: Optional[str] = None,
+        verified_method: Optional[str] = None,
+        error_message: Optional[str] = None,
+        clear_error: bool = False,
+    ) -> None:
+        if status not in ITEM_STATUSES:
+            raise ValueError(f"Unsupported item status: {status}")
+        if verified_method is not None and verified_method not in VERIFIED_METHODS:
+            raise ValueError(f"Unsupported verified_method: {verified_method}")
+
+        now = utc_now()
+        updates = ["status = ?", "updated_at = ?"]
+        params: list[Any] = [status, now]
+
+        if dest_id is not None:
+            updates.append("dest_id = ?")
+            params.append(dest_id)
+        if dest_parent_id is not None:
+            updates.append("dest_parent_id = ?")
+            params.append(dest_parent_id)
+        if dest_md5 is not None:
+            updates.append("dest_md5 = ?")
+            params.append(dest_md5)
+        if source_md5 is not None:
+            updates.append("source_md5 = ?")
+            params.append(source_md5)
+        if verified_method is not None:
+            updates.append("verified_method = ?")
+            params.append(verified_method)
+        if clear_error:
+            updates.append("error_message = NULL")
+        elif error_message is not None:
+            updates.append("error_message = ?")
+            params.append(error_message)
+
+        params.append(item_id)
+        with self.connect() as conn:
+            conn.execute(f"UPDATE items SET {', '.join(updates)} WHERE id = ?", params)
+
+    def get_batch_status_counts(self, batch_id: int) -> dict[str, int]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM items WHERE batch_id = ? GROUP BY status",
+                (batch_id,),
+            ).fetchall()
+            return {row["status"]: int(row["cnt"]) for row in rows}
+
+    def can_advance_batch(self, batch_id: int) -> tuple[bool, str]:
+        """
+        Enforce the batch advancement gate:
+        - Under checksum/size: every copyable item must reach VERIFIED.
+        - Under none: every copyable item must reach COPIED_UNVERIFIED (or VERIFIED) with zero failures.
+        """
+        batch = self.get_batch(batch_id)
+        if not batch:
+            return False, f"Batch {batch_id} not found."
+        counts = self.get_batch_status_counts(batch_id)
+        total = sum(counts.values())
+        if total == 0:
+            return True, "Empty batch."
+
+        verify_mode = batch["verify_mode"]
+        if verify_mode in ("checksum", "size"):
+            verified = counts.get("VERIFIED", 0)
+            if verified == total:
+                return True, f"All {total} items VERIFIED under {verify_mode}."
+            return (
+                False,
+                f"Batch {batch_id} ({verify_mode}) blocked: {verified}/{total} VERIFIED; counts={counts}",
+            )
+
+        # verify_mode == 'none'
+        acceptable = counts.get("COPIED_UNVERIFIED", 0) + counts.get("VERIFIED", 0)
+        if acceptable == total:
+            return True, f"All {total} items COPIED_UNVERIFIED under none."
+        return (
+            False,
+            f"Batch {batch_id} (none) blocked: {acceptable}/{total} COPIED_UNVERIFIED; counts={counts}",
+        )
+
+    def finalize_batch_if_ready(self, batch_id: int) -> bool:
+        """Transition batch to DONE if the advancement gate is satisfied, else FAILED."""
+        ok, reason = self.can_advance_batch(batch_id)
+        if ok:
+            self.update_batch_status(batch_id, "DONE", error_message=None)
+            return True
+        self.update_batch_status(batch_id, "FAILED", error_message=reason)
+        return False
+
+    def get_summary(self, job_id: Optional[int] = None) -> dict[str, Any]:
+        batches = self.list_batches(job_id=job_id)
+        summary_batches = []
+        totals = {s: 0 for s in ITEM_STATUSES}
+        for b in batches:
+            counts = self.get_batch_status_counts(b["id"])
+            for s, c in counts.items():
+                totals[s] = totals.get(s, 0) + c
+            summary_batches.append({**b, "item_counts": counts})
+        return {"batches": summary_batches, "item_totals": totals}
+
+    def export_to_json(
+        self, json_path: str = "migration_state.json", job_id: Optional[int] = None
+    ) -> dict[str, Any]:
+        """Export jobs, batches, and items from SQLite to a Colab-compatible JSON file."""
+        with self.connect() as conn:
+            if job_id is not None:
+                jobs = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM jobs WHERE id = ? ORDER BY id ASC", (job_id,)
+                    ).fetchall()
+                ]
+                batches = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM batches WHERE job_id = ? ORDER BY batch_number ASC, id ASC",
+                        (job_id,),
+                    ).fetchall()
+                ]
+                batch_ids = [b["id"] for b in batches]
+                if batch_ids:
+                    placeholders = ",".join("?" for _ in batch_ids)
+                    items = [
+                        dict(r)
+                        for r in conn.execute(
+                            f"SELECT * FROM items WHERE batch_id IN ({placeholders}) ORDER BY id ASC",
+                            batch_ids,
+                        ).fetchall()
+                    ]
+                else:
+                    items = []
+            else:
+                jobs = [
+                    dict(r)
+                    for r in conn.execute("SELECT * FROM jobs ORDER BY id ASC").fetchall()
+                ]
+                batches = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM batches ORDER BY batch_number ASC, id ASC"
+                    ).fetchall()
+                ]
+                items = [
+                    dict(r)
+                    for r in conn.execute("SELECT * FROM items ORDER BY id ASC").fetchall()
+                ]
+
+        payload = {
+            "schema_version": 1,
+            "exported_at": utc_now(),
+            "jobs": jobs,
+            "batches": batches,
+            "items": items,
+        }
+        parent = os.path.dirname(os.path.abspath(json_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        return {
+            "json_path": json_path,
+            "jobs": len(jobs),
+            "batches": len(batches),
+            "items": len(items),
+        }
+
+    def import_from_json(self, json_path: str, replace: bool = False) -> dict[str, Any]:
+        """Import jobs, batches, and items from JSON into SQLite (optionally replacing existing rows)."""
+        with open(json_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+
+        jobs = payload.get("jobs", [])
+        batches = payload.get("batches", [])
+        items = payload.get("items", [])
+
+        with self.connect() as conn:
+            if replace:
+                conn.execute("DELETE FROM items")
+                conn.execute("DELETE FROM batches")
+                conn.execute("DELETE FROM jobs")
+
+            job_id_map: dict[int, int] = {}
+            for job in jobs:
+                old_jid = job.get("id")
+                cur = conn.execute(
+                    """
+                    INSERT INTO jobs (source_root, dest_root, engine, verify_mode, is_local_source, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        job["source_root"],
+                        job["dest_root"],
+                        job.get("engine", "drive_api"),
+                        job.get("verify_mode", "checksum"),
+                        int(job.get("is_local_source", 0)),
+                        job.get("created_at") or utc_now(),
+                        job.get("updated_at") or utc_now(),
+                    ),
+                )
+                if old_jid is not None:
+                    job_id_map[int(old_jid)] = int(cur.lastrowid)
+
+            batch_id_map: dict[int, int] = {}
+            for batch in batches:
+                old_bid = batch.get("id")
+                mapped_jid = job_id_map.get(batch.get("job_id")) if batch.get("job_id") is not None else None
+                cur = conn.execute(
+                    """
+                    INSERT INTO batches (job_id, batch_number, engine, verify_mode, status, source_root, dest_root, error_message, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mapped_jid,
+                        batch["batch_number"],
+                        batch.get("engine", "drive_api"),
+                        batch.get("verify_mode", "checksum"),
+                        batch.get("status", "PLANNED"),
+                        batch.get("source_root"),
+                        batch.get("dest_root"),
+                        batch.get("error_message"),
+                        batch.get("created_at") or utc_now(),
+                        batch.get("updated_at") or utc_now(),
+                    ),
+                )
+                if old_bid is not None:
+                    batch_id_map[int(old_bid)] = int(cur.lastrowid)
+
+            imported_items = 0
+            for item in items:
+                mapped_bid = batch_id_map.get(item["batch_id"])
+                if mapped_bid is None:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO items (
+                        batch_id, relative_path, name, mime_type, is_native_doc,
+                        source_id, source_parent_id, dest_id, dest_parent_id,
+                        size, source_md5, dest_md5, verified_method, status,
+                        error_message, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mapped_bid,
+                        item["relative_path"],
+                        item["name"],
+                        item.get("mime_type"),
+                        int(item.get("is_native_doc", 0)),
+                        item.get("source_id"),
+                        item.get("source_parent_id"),
+                        item.get("dest_id"),
+                        item.get("dest_parent_id"),
+                        item.get("size"),
+                        item.get("source_md5"),
+                        item.get("dest_md5"),
+                        item.get("verified_method"),
+                        item.get("status", "PENDING"),
+                        item.get("error_message"),
+                        item.get("created_at") or utc_now(),
+                        item.get("updated_at") or utc_now(),
+                    ),
+                )
+                imported_items += 1
+
+        return {
+            "json_path": json_path,
+            "jobs_imported": len(job_id_map) if job_id_map else len(jobs),
+            "batches_imported": len(batch_id_map),
+            "items_imported": imported_items,
+        }

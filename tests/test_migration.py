@@ -1,0 +1,578 @@
+"""Unit tests for Google Drive / Shared Drive migration modes, state DB, resume, and audit."""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from migration.drive_engine import (
+    DriveAPIClient,
+    crawl_local_source,
+    run_drive_batch,
+)
+from migration import migrate
+from migration.rclone_engine import (
+    RcloneRunner,
+    build_rclone_check_cmd,
+    build_rclone_copy_cmd,
+    run_rclone_batch,
+)
+from migration.state_db import MigrationStateDB, resolve_verify_mode
+from migration.verifier import DRIVE_METADATA_FIELDS
+
+
+class FakeDriveClient(DriveAPIClient):
+    """In-memory mock of DriveAPIClient that records API calls and metadata fields."""
+
+    def __init__(self, files_by_id: dict[str, dict], folders: dict[str, list[dict]]) -> None:
+        self.service = None
+        self._folder_cache = {}
+        self.files_by_id = dict(files_by_id)
+        self.folders = {k: list(v) for k, v in folders.items()}
+        self.calls: list[tuple[str, dict]] = []
+        self._next_id = 100
+
+    def get_file_metadata(self, file_id: str):
+        self.calls.append(("get_file_metadata", {"file_id": file_id, "fields": DRIVE_METADATA_FIELDS}))
+        return self.files_by_id.get(file_id)
+
+    def list_folder(self, folder_id: str):
+        self.calls.append(("list_folder", {"folder_id": folder_id}))
+        return list(self.folders.get(folder_id, []))
+
+    def ensure_folder(self, parent_id: str, name: str) -> str:
+        key = (parent_id, name)
+        if key in self._folder_cache:
+            return self._folder_cache[key]
+        for entry in self.folders.get(parent_id, []):
+            if entry.get("name") == name and entry.get("mimeType") == "application/vnd.google-apps.folder":
+                self._folder_cache[key] = entry["id"]
+                return entry["id"]
+        self._next_id += 1
+        fid = f"folder_{self._next_id}"
+        entry = {
+            "id": fid,
+            "name": name,
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": [parent_id],
+            "trashed": False,
+        }
+        self.folders.setdefault(parent_id, []).append(entry)
+        self.folders.setdefault(fid, [])
+        self.files_by_id[fid] = entry
+        self._folder_cache[key] = fid
+        return fid
+
+    def copy_file(self, source_id: str, dest_parent_id: str, name: str):
+        self.calls.append(
+            (
+                "copy_file",
+                {"source_id": source_id, "dest_parent_id": dest_parent_id, "name": name, "fields": DRIVE_METADATA_FIELDS},
+            )
+        )
+        src = self.files_by_id[source_id]
+        self._next_id += 1
+        dest_id = f"dest_{self._next_id}"
+        copied = {
+            "id": dest_id,
+            "name": name,
+            "mimeType": src["mimeType"],
+            "parents": [dest_parent_id],
+            "trashed": False,
+        }
+        if "size" in src:
+            copied["size"] = src["size"]
+        if "md5Checksum" in src:
+            copied["md5Checksum"] = src["md5Checksum"]
+        self.files_by_id[dest_id] = copied
+        self.folders.setdefault(dest_parent_id, []).append(copied)
+        return copied
+
+
+class FakeRcloneRunner(RcloneRunner):
+    """Mock RcloneRunner recording commands and returning deterministic JSON-log responses."""
+
+    def __init__(self, remote_entries: dict[str, list[dict]] | None = None) -> None:
+        super().__init__(rclone_config="/tmp/rclone.conf")
+        self.remote_entries = remote_entries or {}
+        self.recorded_cmds: list[list[str]] = []
+        self.fail_on_check_paths: list[str] = []
+        self.fail_on_copy_paths: list[str] = []
+
+    def lsjson(self, root_path: str, include_hashes: bool = False):
+        return list(self.remote_entries.get(root_path, []))
+
+    def copy_manifest(
+        self,
+        source_root: str,
+        dest_root: str,
+        rel_paths: list[str],
+        verify_mode: str,
+        drive_server_side: bool = True,
+        dry_run: bool = False,
+        extra_args=None,
+    ):
+        cmd = build_rclone_copy_cmd(
+            source_root=source_root,
+            dest_root=dest_root,
+            files_from_path="manifest.txt",
+            verify_mode=verify_mode,
+            rclone_config=self.rclone_config,
+            drive_server_side=drive_server_side,
+            dry_run=dry_run,
+            extra_args=extra_args,
+        )
+        self.recorded_cmds.append(cmd)
+        failed = {p: "simulated copy error" for p in rel_paths if p in self.fail_on_copy_paths}
+        succeeded = {p for p in rel_paths if p not in failed}
+        return {
+            "returncode": 1 if failed else 0,
+            "cmd": cmd,
+            "succeeded": succeeded,
+            "failed": failed,
+            "stderr": "error" if failed else "",
+        }
+
+    def check_one_way(
+        self,
+        source_root: str,
+        dest_root: str,
+        rel_paths: list[str],
+        verify_mode: str,
+        drive_server_side: bool = True,
+        extra_args=None,
+    ):
+        cmd = build_rclone_check_cmd(
+            source_root=source_root,
+            dest_root=dest_root,
+            files_from_path="manifest.txt",
+            verify_mode=verify_mode,
+            rclone_config=self.rclone_config,
+            drive_server_side=drive_server_side,
+            extra_args=extra_args,
+        )
+        self.recorded_cmds.append(cmd)
+        failed = [p for p in rel_paths if p in self.fail_on_check_paths]
+        return {
+            "returncode": 1 if failed else 0,
+            "cmd": cmd,
+            "failed_paths": failed,
+            "error_summary": "hash mismatch" if failed else "",
+        }
+
+
+class MigrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "migration_state.db")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_verify_mode_defaults(self) -> None:
+        self.assertEqual(resolve_verify_mode("auto", is_local_source=False), "checksum")
+        self.assertEqual(resolve_verify_mode("auto", is_local_source=True), "size")
+        self.assertEqual(resolve_verify_mode("none", is_local_source=False), "none")
+        with self.assertRaises(ValueError):
+            resolve_verify_mode("invalid", is_local_source=False)
+
+    def test_local_crawl_skips_md5_under_size_and_none(self) -> None:
+        sample = Path(self.tmp.name) / "data.bin"
+        sample.write_bytes(b"hello-world")
+        items_size = crawl_local_source(self.tmp.name, verify_mode="size")
+        items_none = crawl_local_source(self.tmp.name, verify_mode="none")
+        items_chk = crawl_local_source(self.tmp.name, verify_mode="checksum")
+
+        self.assertIsNone(items_size[0]["source_md5"])
+        self.assertIsNone(items_none[0]["source_md5"])
+        self.assertIsNotNone(items_chk[0]["source_md5"])
+
+    def test_sqlite_schema_and_legacy_upgrade(self) -> None:
+        legacy_db = os.path.join(self.tmp.name, "legacy.db")
+        conn = sqlite3.connect(legacy_db)
+        try:
+            with conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE batches (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id INTEGER,
+                        batch_number INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    CREATE TABLE items (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        batch_id INTEGER NOT NULL,
+                        relative_path TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        mime_type TEXT,
+                        source_id TEXT,
+                        source_parent_id TEXT,
+                        dest_id TEXT,
+                        dest_parent_id TEXT,
+                        size INTEGER,
+                        status TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    );
+                    """
+                )
+        finally:
+            conn.close()
+        db = MigrationStateDB(legacy_db)
+        with db.connect() as conn:
+            b_cols = {r["name"] for r in conn.execute("PRAGMA table_info(batches)").fetchall()}
+            i_cols = {r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()}
+        self.assertIn("verify_mode", b_cols)
+        self.assertIn("source_md5", i_cols)
+        self.assertIn("dest_md5", i_cols)
+        self.assertIn("verified_method", i_cols)
+
+    def test_drive_checksum_inline_and_native_doc(self) -> None:
+        files = {
+            "f_bin": {
+                "id": "f_bin",
+                "name": "movie.mkv",
+                "mimeType": "video/x-matroska",
+                "size": "1024",
+                "md5Checksum": "abc123",
+                "parents": ["src_root"],
+                "trashed": False,
+            },
+            "f_doc": {
+                "id": "f_doc",
+                "name": "Project Notes",
+                "mimeType": "application/vnd.google-apps.document",
+                "parents": ["src_root"],
+                "trashed": False,
+            },
+        }
+        folders = {"src_root": [files["f_bin"], files["f_doc"]], "dst_root": []}
+        client = FakeDriveClient(files, folders)
+
+        res = migrate.run_migration(
+            source="src_root",
+            dest="dst_root",
+            db_path=self.db_path,
+            engine="drive_api",
+            verify_mode="checksum",
+            batch_size=10,
+            drive_client=client,
+        )
+        self.assertIsNone(res["execution"]["halted_at_batch"])
+
+        db = MigrationStateDB(self.db_path)
+        bid = res["plan"]["batch_ids"][0]
+        batch = db.get_batch(bid)
+        self.assertEqual(batch["status"], "DONE")
+        self.assertEqual(batch["verify_mode"], "checksum")
+
+        items = {it["name"]: it for it in db.get_batch_items(bid)}
+        self.assertEqual(items["movie.mkv"]["status"], "VERIFIED")
+        self.assertEqual(items["movie.mkv"]["verified_method"], "checksum")
+        self.assertEqual(items["movie.mkv"]["dest_md5"], "abc123")
+        self.assertEqual(items["Project Notes"]["status"], "VERIFIED")
+        self.assertEqual(items["Project Notes"]["verified_method"], "metadata_only")
+        # Inline verification means zero post-copy files.get calls
+        self.assertFalse(any(c[0] == "get_file_metadata" for c in client.calls))
+
+    def test_none_mode_and_deferred_audit_upgrade(self) -> None:
+        files = {
+            "f1": {
+                "id": "f1",
+                "name": "a.bin",
+                "mimeType": "application/octet-stream",
+                "size": "500",
+                "md5Checksum": "md5_a",
+                "parents": ["src_root"],
+                "trashed": False,
+            },
+            "f2": {
+                "id": "f2",
+                "name": "b.bin",
+                "mimeType": "application/octet-stream",
+                "size": "700",
+                "md5Checksum": "md5_b",
+                "parents": ["src_root"],
+                "trashed": False,
+            },
+        }
+        folders = {"src_root": [files["f1"], files["f2"]], "dst_root": []}
+        client = FakeDriveClient(files, folders)
+
+        res = migrate.run_migration(
+            source="src_root",
+            dest="dst_root",
+            db_path=self.db_path,
+            engine="drive_api",
+            verify_mode="none",
+            batch_size=1,
+            drive_client=client,
+        )
+        self.assertIsNone(res["execution"]["halted_at_batch"])
+        self.assertEqual(len(res["plan"]["batch_ids"]), 2)
+
+        db = MigrationStateDB(self.db_path)
+        unverified = db.get_unverified_items()
+        self.assertEqual(len(unverified), 2)
+        self.assertTrue(all(it["verified_method"] == "skipped" for it in unverified))
+        # source_md5 was skipped during initial none crawl
+        self.assertTrue(all(it["source_md5"] is None for it in unverified))
+        for bid in res["plan"]["batch_ids"]:
+            self.assertEqual(db.get_batch(bid)["status"], "DONE")
+
+        # Now run deferred audit on batch 1 with --verify-mode checksum
+        audit_res = migrate.audit_batches(
+            db_path=self.db_path,
+            batch_id=res["plan"]["batch_ids"][0],
+            verify_mode="checksum",
+            drive_client=client,
+        )
+        self.assertTrue(audit_res["audited_batches"][0]["batch_done"])
+        b1_items = db.get_batch_items(res["plan"]["batch_ids"][0])
+        self.assertEqual(b1_items[0]["status"], "VERIFIED")
+        self.assertEqual(b1_items[0]["verified_method"], "checksum")
+        self.assertEqual(b1_items[0]["source_md5"], "md5_a")
+        # Batch 2 remains COPIED_UNVERIFIED
+        self.assertEqual(len(db.get_unverified_items()), 1)
+
+    def test_batch_advancement_gate_blocks_on_failure(self) -> None:
+        files = {
+            "f1": {
+                "id": "f1",
+                "name": "bad.bin",
+                "mimeType": "application/octet-stream",
+                "size": "100",
+                "md5Checksum": "good_md5",
+                "parents": ["src_root"],
+                "trashed": False,
+            },
+            "f2": {
+                "id": "f2",
+                "name": "next.bin",
+                "mimeType": "application/octet-stream",
+                "size": "200",
+                "md5Checksum": "md5_2",
+                "parents": ["src_root"],
+                "trashed": False,
+            },
+        }
+        folders = {"src_root": [files["f1"], files["f2"]], "dst_root": []}
+
+        class CorruptingDriveClient(FakeDriveClient):
+            def copy_file(self, source_id, dest_parent_id, name):
+                resp = super().copy_file(source_id, dest_parent_id, name)
+                if name == "bad.bin":
+                    resp["md5Checksum"] = "corrupted_md5"
+                return resp
+
+        client = CorruptingDriveClient(files, folders)
+        res = migrate.run_migration(
+            source="src_root",
+            dest="dst_root",
+            db_path=self.db_path,
+            engine="drive_api",
+            verify_mode="checksum",
+            batch_size=1,
+            drive_client=client,
+        )
+        b1, b2 = res["plan"]["batch_ids"]
+        self.assertEqual(res["execution"]["halted_at_batch"], b1)
+
+        db = MigrationStateDB(self.db_path)
+        self.assertEqual(db.get_batch(b1)["status"], "FAILED")
+        self.assertEqual(db.get_batch(b2)["status"], "PLANNED")
+        self.assertEqual(db.get_batch_items(b2)[0]["status"], "PENDING")
+
+    def test_resume_deduplication_per_verify_mode(self) -> None:
+        files = {
+            "src_1": {
+                "id": "src_1",
+                "name": "match.bin",
+                "mimeType": "application/octet-stream",
+                "size": "100",
+                "md5Checksum": "md5_expected",
+                "parents": ["src_root"],
+                "trashed": False,
+            },
+            "dst_existing": {
+                "id": "dst_existing",
+                "name": "match.bin",
+                "mimeType": "application/octet-stream",
+                "size": "100",
+                "md5Checksum": "md5_different",
+                "parents": ["dst_root"],
+                "trashed": False,
+            },
+        }
+        folders = {"src_root": [files["src_1"]], "dst_root": [files["dst_existing"]]}
+        client = FakeDriveClient(files, folders)
+
+        db = MigrationStateDB(self.db_path)
+        jid = db.create_job("src_root", "dst_root", "drive_api", "checksum")
+        bid = db.create_batch(jid, 1, "drive_api", "checksum", "src_root", "dst_root", status="RUNNING")
+        db.add_items(
+            bid,
+            [
+                {
+                    "relative_path": "match.bin",
+                    "name": "match.bin",
+                    "mime_type": "application/octet-stream",
+                    "source_id": "src_1",
+                    "source_parent_id": "src_root",
+                    "dest_parent_id": "dst_root",
+                    "size": 100,
+                    "source_md5": "md5_expected",
+                    "status": "PENDING",
+                }
+            ],
+        )
+
+        # Under checksum: md5 mismatch means it must NOT dedup, so it re-copies
+        res_chk = run_drive_batch(db, client, bid, "dst_root", verify_mode="checksum")
+        self.assertEqual(res_chk["deduped"], 0)
+        self.assertEqual(res_chk["copied"], 1)
+
+        # Under size: matching name + mimeType + size DOES dedup without calling copy_file
+        bid2 = db.create_batch(jid, 2, "drive_api", "size", "src_root", "dst_root", status="RUNNING")
+        db.add_items(
+            bid2,
+            [
+                {
+                    "relative_path": "match.bin",
+                    "name": "match.bin",
+                    "mime_type": "application/octet-stream",
+                    "source_id": "src_1",
+                    "source_parent_id": "src_root",
+                    "dest_parent_id": "dst_root",
+                    "size": 100,
+                    "status": "PENDING",
+                }
+            ],
+        )
+        res_size = run_drive_batch(db, client, bid2, "dst_root", verify_mode="size")
+        self.assertEqual(res_size["deduped"], 1)
+        self.assertEqual(res_size["copied"], 0)
+        self.assertEqual(db.get_batch_items(bid2)[0]["verified_method"], "size")
+
+    def test_rclone_flags_per_verify_mode(self) -> None:
+        runner_chk = FakeRcloneRunner(
+            {"gdrive:src": [{"Path": "a.txt", "Name": "a.txt", "Size": 10, "Hashes": {"md5": "aaa"}}]}
+        )
+        migrate.run_migration(
+            source="gdrive:src",
+            dest="sdrive:dst",
+            db_path=self.db_path,
+            engine="rclone",
+            verify_mode="checksum",
+            strict_post_batch=True,
+            rclone_runner=runner_chk,
+        )
+        copy_cmd, check_cmd = runner_chk.recorded_cmds
+        self.assertIn("--drive-server-side-across-configs", copy_cmd)
+        self.assertNotIn("--size-only", copy_cmd)
+        self.assertIn("check", check_cmd)
+        self.assertIn("--one-way", check_cmd)
+
+        # Size mode adds --size-only to both copy and check --one-way
+        db2 = os.path.join(self.tmp.name, "size.db")
+        runner_size = FakeRcloneRunner(
+            {"gdrive:src": [{"Path": "a.txt", "Name": "a.txt", "Size": 10}]}
+        )
+        migrate.run_migration(
+            source="gdrive:src",
+            dest="sdrive:dst",
+            db_path=db2,
+            engine="rclone",
+            verify_mode="size",
+            strict_post_batch=True,
+            rclone_runner=runner_size,
+        )
+        copy_sz, check_sz = runner_size.recorded_cmds
+        self.assertIn("--size-only", copy_sz)
+        self.assertIn("--size-only", check_sz)
+
+        # None mode uses --ignore-existing --no-check-dest and skips check completely
+        db3 = os.path.join(self.tmp.name, "none.db")
+        runner_none = FakeRcloneRunner(
+            {"gdrive:src": [{"Path": "a.txt", "Name": "a.txt", "Size": 10}]}
+        )
+        migrate.run_migration(
+            source="gdrive:src",
+            dest="sdrive:dst",
+            db_path=db3,
+            engine="rclone",
+            verify_mode="none",
+            strict_post_batch=True,
+            rclone_runner=runner_none,
+        )
+        self.assertEqual(len(runner_none.recorded_cmds), 1)
+        copy_none = runner_none.recorded_cmds[0]
+        self.assertIn("--ignore-existing", copy_none)
+        self.assertIn("--no-check-dest", copy_none)
+
+    def test_xfilemanager_notebook_standalone_and_json_roundtrip(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        nb_path = repo_root / "xfilemanager.ipynb"
+        self.assertTrue(nb_path.exists())
+
+        raw_text = nb_path.read_text(encoding="utf-8")
+        for py_ref in ("migrate.py", "state_db.py", "verifier.py", "drive_engine.py", "rclone_engine.py"):
+            self.assertNotIn(py_ref, raw_text)
+
+        nb = json.loads(raw_text)
+        self.assertGreaterEqual(len(nb["cells"]), 2)
+        cell0_src = "".join(nb["cells"][0]["source"])
+        self.assertIn("Upload_Job_JSON", cell0_src)
+        self.assertIn("Migration_JSON_Path", cell0_src)
+
+        second_cell_src = "".join(nb["cells"][1]["source"])
+        self.assertIn("Drive & Shared Drive Migration", second_cell_src)
+        self.assertIn("JsonMigrationState", second_cell_src)
+        ast.parse(second_cell_src)
+
+        # Verify SQLite -> JSON export -> notebook Status execution -> JSON -> SQLite import
+        db = MigrationStateDB(self.db_path)
+        jid = db.create_job("src_root", "dst_root", "drive_api", "none")
+        bid = db.create_batch(jid, 1, "drive_api", "none", "src_root", "dst_root", status="DONE")
+        db.add_items(
+            bid,
+            [
+                {
+                    "relative_path": "clip.mp4",
+                    "name": "clip.mp4",
+                    "mime_type": "video/mp4",
+                    "source_id": "s1",
+                    "dest_id": "d1",
+                    "size": 4096,
+                    "verified_method": "skipped",
+                    "status": "COPIED_UNVERIFIED",
+                }
+            ],
+        )
+        json_path = os.path.join(self.tmp.name, "migration_state.json")
+        exp = db.export_to_json(json_path)
+        self.assertEqual(exp["items"], 1)
+
+        # Execute notebook Cell 1 in Status mode against exported JSON
+        ns = {"Migration_JSON_Path": json_path}
+        exec(compile(second_cell_src, "cell1.py", "exec"), ns)
+        self.assertEqual(len(ns["_state"].get_unverified_items()), 1)
+
+        # Re-import JSON into a fresh SQLite database
+        db2_path = os.path.join(self.tmp.name, "reimported.db")
+        db2 = MigrationStateDB(db2_path)
+        imp = db2.import_from_json(json_path)
+        self.assertEqual(imp["items_imported"], 1)
+        self.assertEqual(len(db2.get_unverified_items()), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

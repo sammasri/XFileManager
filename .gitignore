@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+migration_state.json
+token.json
+credentials.json
+.ipynb_checkpoints/
+.vscode/
