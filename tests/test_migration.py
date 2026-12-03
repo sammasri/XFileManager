@@ -1721,6 +1721,155 @@ class _DriveAPIClient:
         self.assertEqual([b["status"] for b in b_final], ["DONE"] * 6)
         self.assertEqual(st2.get_consistency_report(jid)["status"], "CONSISTENT_COMPLETE")
 
+    def test_live_total_progress_and_post_batch_where_we_are_banner(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        nb_path = Path(__file__).resolve().parent.parent / "xfilemanager.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        cell0_src = "".join(nb["cells"][0]["source"])
+        cell1_src = "".join(nb["cells"][1]["source"])
+        cell8_src = "".join(nb["cells"][8]["source"])
+
+        shared_start = cell0_src.index("# ---- Shared Migration Constants & Helpers")
+        shared_end = cell0_src.index("# Assuming these helper functions/regexes exist in your environment")
+        shared_defs = cell0_src[shared_start:shared_end].split("migration_job_state = None")[0]
+
+        ast.parse(shared_defs)
+        ast.parse(cell1_src)
+        ast.parse(cell8_src)
+
+        ns = {
+            "os": os,
+            "re": __import__("re"),
+            "json": json,
+            "hashlib": __import__("hashlib"),
+            "mimetypes": __import__("mimetypes"),
+            "subprocess": __import__("subprocess"),
+            "tempfile": __import__("tempfile"),
+            "datetime": __import__("datetime").datetime,
+            "timezone": __import__("datetime").timezone,
+            "colab_files": None,
+            "Migration_JSON_Path": os.path.join(self.tmp.name, "prog_state.json"),
+        }
+        exec(compile(shared_defs, "cell0_shared.py", "exec"), ns)
+
+        # 1) MigProgress.set_overall renders Total Job progress in plain-text mode
+        prog = ns["MigProgress"](interval_sec=0.0)
+        prog._use_html = False
+        prog.set_overall(
+            prior_items=500,
+            job_total_items=2000,
+            prior_bytes=1024 * 1024,
+            job_total_bytes=4 * 1024 * 1024,
+            batch_target_bytes=1024 * 1024,
+            batch_num=2,
+            total_batches=4,
+            session_prior_bytes=512 * 1024,
+            batch_pre_bytes=0,
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            prog.update("Drive Batch 2", items=250, total_bytes=512 * 1024, done=250, total=500, force=True)
+        out_txt = buf.getvalue()
+        self.assertIn("Total: 1.50 MB/4.00 MB (37.5%)", out_txt)
+        self.assertIn("Rem: 2.50 MB", out_txt)
+        self.assertIn("Items: 750/2,000", out_txt)
+        self.assertIn("Session: 1.00 MB", out_txt)
+
+        # 2) Build a 3-batch job (Batch 1 DONE, Batch 2 & 3 PLANNED) and run Cell 1 WITHOUT re-running Cell 0
+        # (simulate an older MigProgress without set_overall to verify _attach_overall_to_progress shim too)
+        state_path = os.path.join(self.tmp.name, "live_prog_state.json")
+        state = ns["JsonMigrationState"](state_path)
+        all_items = [
+            {
+                "relative_path": f"dir/f_{i}.bin",
+                "name": f"f_{i}.bin",
+                "mime_type": "application/octet-stream",
+                "source_id": f"s_{i}",
+                "dest_id": f"d_{i}" if i < 2 else None,
+                "size": 1000,
+                "source_md5": "m1",
+                "dest_md5": "m1" if i < 2 else None,
+                "verified_method": "checksum" if i < 2 else None,
+                "status": "VERIFIED" if i < 2 else "PENDING",
+            }
+            for i in range(6)
+        ]
+        baseline = ns["compute_job_baseline"](all_items, total_batches=3)
+        with state.batch_transaction():
+            jid = state.create_job(
+                "1Src", "1Dst", "drive_api", "checksum",
+                options={"verify_mode": "checksum", "batch_size": 2, "auto_split": True, "preserve_sharing": False, "baseline": baseline},
+            )
+            state.get_job(jid)["baseline"] = baseline
+            for bnum in range(1, 4):
+                bid = state.create_batch(jid, bnum, "drive_api", "checksum", "1Src", "1Dst", status="DONE" if bnum == 1 else "PLANNED")
+                state.add_items(bid, all_items[(bnum - 1) * 2 : bnum * 2])
+
+        class _FakeHandle:
+            def __init__(self, html_str, box_sink):
+                box_sink.append(html_str)
+            def update(self, html_str):
+                rendered_boxes.append(html_str)
+
+        rendered_boxes = []
+
+        class _LegacyMigProgress:
+            def __init__(self, interval_sec=2.0):
+                self.interval_sec = 0.0
+                self.enabled = True
+                self.started_at = 0.0
+                self._last_emit = 0.0
+                self.emit_count = 0
+                self._handle = None
+                self._use_html = True
+                self._HTML = lambda s: s
+                self._display = lambda s, display_id=True: _FakeHandle(s, rendered_boxes)
+            def update(self, phase, folders=0, items=0, total_bytes=0, current="", done=None, total=None, extra="", force=False):
+                pass
+
+        ns_legacy = dict(ns)
+        ns_legacy["MigProgress"] = _LegacyMigProgress
+        ns_legacy["Migration_JSON_Path"] = state_path
+
+        stub_cls = '''
+class _DriveAPIClient:
+    def __init__(self, creds_file=None):
+        self._fcache = {}
+    def ensure_folder(self, parent_id, name):
+        return f"dir_{name}"
+    def list_folder(self, fid, include_permissions=False):
+        return []
+    def copy_file(self, src_id, dst_parent_id, name):
+        return {"id": f"d_{src_id}", "name": name, "mimeType": "application/octet-stream", "size": "1000", "md5Checksum": "m1", "parents": [dst_parent_id], "trashed": False}
+'''
+        c1_run_next = (
+            cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"')
+            .replace("Preserve_Sharing = True", "Preserve_Sharing = False")
+            .replace('State_JSON = ""', f'State_JSON = {json.dumps(state_path)}')
+            .replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")
+        )
+        run_buf = io.StringIO()
+        with redirect_stdout(run_buf):
+            exec(compile(c1_run_next, "cell1_live_prog.py", "exec"), ns_legacy)
+
+        run_out = run_buf.getvalue()
+        # Legacy Cell 0 MigProgress was upgraded in-place to render dual HTML bars (Batch #2/3 + Total Job)
+        self.assertTrue(len(rendered_boxes) >= 2)
+        final_html = rendered_boxes[-1]
+        self.assertIn("Batch #2/3:", final_html)
+        self.assertIn("Total Job:", final_html)
+        self.assertIn("3.91 KB / 5.86 KB (<b>66.67%</b>)", final_html)
+        self.assertIn("Remaining: <b>1.95 KB</b>", final_html)
+        self.assertIn("Items: <b>4 / 6</b>", final_html)
+        self.assertIn("Session: <b>1.95 KB</b>", final_html)
+        # Session bytes tracked across runs in globals
+        self.assertEqual(ns_legacy["_MIG_SESSION_BYTES"], 2000)
+        # Post-batch Where We Are banner printed (or rendered) with batches done, remaining, session, and next batch
+        self.assertIn("[Where We Are] Batches: 2/3 DONE (1 left)", run_out)
+        self.assertIn("Next: Batch #3/3 (2 items, 1.95 KB)", run_out)
+
 
 if __name__ == "__main__":
     unittest.main()
