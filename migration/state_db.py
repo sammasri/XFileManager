@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -55,6 +57,79 @@ def resolve_verify_mode(
     return normalized
 
 
+_SIZE_UNITS = {
+    "B": 1,
+    "K": 1024,
+    "KB": 1024,
+    "M": 1024**2,
+    "MB": 1024**2,
+    "G": 1024**3,
+    "GB": 1024**3,
+    "T": 1024**4,
+    "TB": 1024**4,
+}
+
+
+def parse_size_limit(limit: Optional[Any]) -> int:
+    """Parse byte size limit such as '50 GB', '700g', or integer bytes into bytes (0 = unlimited)."""
+    if not limit:
+        return 0
+    if isinstance(limit, (int, float)):
+        return max(0, int(limit))
+    text = str(limit).strip().upper()
+    if not text or text in ("0", "NONE", "UNLIMITED"):
+        return 0
+    match = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([A-Z]+)?$", text)
+    if not match:
+        raise ValueError(f"Invalid batch size limit '{limit}'. Expected e.g. '50 GB', '500 MB', or bytes.")
+    num = float(match.group(1))
+    unit = match.group(2) or "B"
+    if unit not in _SIZE_UNITS:
+        raise ValueError(f"Unknown size unit '{unit}' in '{limit}'.")
+    return int(num * _SIZE_UNITS[unit])
+
+
+def split_items_into_batches(
+    items: list[dict[str, Any]],
+    batch_size: int = 100,
+    batch_size_limit: Optional[Any] = "",
+    auto_split: bool = True,
+) -> list[list[dict[str, Any]]]:
+    """
+    Split discovered items into batches:
+    - auto_split=False: returns a single batch containing all items (or [] if empty).
+    - auto_split=True: splits by max item count (`batch_size`) and/or max byte limit (`batch_size_limit`).
+    """
+    if not items:
+        return []
+    if not auto_split:
+        return [list(items)]
+
+    max_count = batch_size if batch_size and batch_size > 0 else 0
+    max_bytes = parse_size_limit(batch_size_limit)
+    if max_count == 0 and max_bytes == 0:
+        return [list(items)]
+
+    batches: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    current_bytes = 0
+
+    for item in items:
+        item_bytes = int(item.get("size") or 0)
+        count_exceeded = bool(max_count and len(current) >= max_count)
+        size_exceeded = bool(max_bytes and current and (current_bytes + item_bytes > max_bytes))
+        if count_exceeded or size_exceeded:
+            batches.append(current)
+            current = []
+            current_bytes = 0
+        current.append(item)
+        current_bytes += item_bytes
+
+    if current:
+        batches.append(current)
+    return batches
+
+
 class MigrationStateDB:
     """Thread-safe / WAL-enabled SQLite wrapper for migration jobs, batches, and items."""
 
@@ -99,6 +174,7 @@ class MigrationStateDB:
                     engine TEXT NOT NULL,
                     verify_mode TEXT NOT NULL CHECK (verify_mode IN ('checksum', 'size', 'none')),
                     is_local_source INTEGER NOT NULL DEFAULT 0,
+                    options_json TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -149,6 +225,7 @@ class MigrationStateDB:
                 """
             )
             # Backfill columns if migrating an older database
+            self._ensure_column(conn, "jobs", "options_json", "TEXT")
             self._ensure_column(
                 conn, "batches", "verify_mode", "TEXT NOT NULL DEFAULT 'checksum'"
             )
@@ -169,29 +246,64 @@ class MigrationStateDB:
         engine: str,
         verify_mode: str,
         is_local_source: bool = False,
+        options: Optional[dict[str, Any]] = None,
     ) -> int:
         if verify_mode not in VERIFY_MODES:
             raise ValueError(f"Unsupported verify_mode: {verify_mode}")
         now = utc_now()
+        options_str = json.dumps(options or {}, ensure_ascii=False)
         with self.connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO jobs (source_root, dest_root, engine, verify_mode, is_local_source, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO jobs (source_root, dest_root, engine, verify_mode, is_local_source, options_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (source_root, dest_root, engine, verify_mode, int(is_local_source), now, now),
+                (source_root, dest_root, engine, verify_mode, int(is_local_source), options_str, now, now),
             )
             return int(cur.lastrowid)
+
+    def _hydrate_job(self, row: Optional[sqlite3.Row]) -> Optional[dict[str, Any]]:
+        if not row:
+            return None
+        d = dict(row)
+        raw_opts = d.get("options_json")
+        try:
+            d["options"] = json.loads(raw_opts) if raw_opts else {}
+        except json.JSONDecodeError:
+            d["options"] = {}
+        return d
 
     def get_job(self, job_id: int) -> Optional[dict[str, Any]]:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            return dict(row) if row else None
+            return self._hydrate_job(row)
 
     def get_latest_job(self) -> Optional[dict[str, Any]]:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT 1").fetchone()
-            return dict(row) if row else None
+            return self._hydrate_job(row)
+
+    def update_job_options(
+        self,
+        job_id: int,
+        options: dict[str, Any],
+        verify_mode: Optional[str] = None,
+    ) -> None:
+        if verify_mode is not None and verify_mode not in VERIFY_MODES:
+            raise ValueError(f"Unsupported verify_mode: {verify_mode}")
+        now = utc_now()
+        opts_str = json.dumps(options, ensure_ascii=False)
+        with self.connect() as conn:
+            if verify_mode is not None:
+                conn.execute(
+                    "UPDATE jobs SET options_json = ?, verify_mode = ?, updated_at = ? WHERE id = ?",
+                    (opts_str, verify_mode, now, job_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE jobs SET options_json = ?, updated_at = ? WHERE id = ?",
+                    (opts_str, now, job_id),
+                )
 
     def create_batch(
         self,
@@ -468,7 +580,7 @@ class MigrationStateDB:
         with self.connect() as conn:
             if job_id is not None:
                 jobs = [
-                    dict(r)
+                    self._hydrate_job(r)
                     for r in conn.execute(
                         "SELECT * FROM jobs WHERE id = ? ORDER BY id ASC", (job_id,)
                     ).fetchall()
@@ -494,7 +606,7 @@ class MigrationStateDB:
                     items = []
             else:
                 jobs = [
-                    dict(r)
+                    self._hydrate_job(r)
                     for r in conn.execute("SELECT * FROM jobs ORDER BY id ASC").fetchall()
                 ]
                 batches = [
@@ -545,10 +657,16 @@ class MigrationStateDB:
             job_id_map: dict[int, int] = {}
             for job in jobs:
                 old_jid = job.get("id")
+                opts = job.get("options")
+                opts_str = (
+                    json.dumps(opts, ensure_ascii=False)
+                    if opts is not None
+                    else job.get("options_json") or "{}"
+                )
                 cur = conn.execute(
                     """
-                    INSERT INTO jobs (source_root, dest_root, engine, verify_mode, is_local_source, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO jobs (source_root, dest_root, engine, verify_mode, is_local_source, options_json, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         job["source_root"],
@@ -556,6 +674,7 @@ class MigrationStateDB:
                         job.get("engine", "drive_api"),
                         job.get("verify_mode", "checksum"),
                         int(job.get("is_local_source", 0)),
+                        opts_str,
                         job.get("created_at") or utc_now(),
                         job.get("updated_at") or utc_now(),
                     ),

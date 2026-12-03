@@ -20,7 +20,12 @@ try:
         is_remote_path,
         run_rclone_batch,
     )
-    from .state_db import MigrationStateDB, VERIFY_MODES, resolve_verify_mode
+    from .state_db import (
+        MigrationStateDB,
+        VERIFY_MODES,
+        resolve_verify_mode,
+        split_items_into_batches,
+    )
     from .verifier import verify_drive_batch, verify_rclone_batch
 except ImportError:
     from drive_engine import (
@@ -35,7 +40,12 @@ except ImportError:
         is_remote_path,
         run_rclone_batch,
     )
-    from state_db import MigrationStateDB, VERIFY_MODES, resolve_verify_mode
+    from state_db import (
+        MigrationStateDB,
+        VERIFY_MODES,
+        resolve_verify_mode,
+        split_items_into_batches,
+    )
     from verifier import verify_drive_batch, verify_rclone_batch
 
 
@@ -63,6 +73,10 @@ def plan_migration(
     engine: str = "auto",
     verify_mode: str = "auto",
     batch_size: int = 100,
+    batch_size_limit: str = "",
+    auto_split: bool = True,
+    strict_post_batch: bool = False,
+    drive_server_side: bool = True,
     credentials_file: Optional[str] = None,
     rclone_config: Optional[str] = None,
     drive_client: Optional[DriveAPIClient] = None,
@@ -87,16 +101,31 @@ def plan_migration(
         else:
             items = crawl_rclone_source(runner, source, verify_mode=resolved_mode)
 
+    job_options = {
+        "verify_mode": resolved_mode,
+        "batch_size": batch_size,
+        "batch_size_limit": batch_size_limit,
+        "auto_split": bool(auto_split),
+        "strict_post_batch": bool(strict_post_batch),
+        "drive_server_side": bool(drive_server_side),
+    }
     job_id = db.create_job(
         source_root=source,
         dest_root=dest,
         engine=resolved_engine,
         verify_mode=resolved_mode,
         is_local_source=is_local,
+        options=job_options,
     )
 
     batches_created: list[int] = []
-    for idx, chunk in enumerate(chunk_items(items, batch_size), start=1):
+    chunks = split_items_into_batches(
+        items,
+        batch_size=batch_size,
+        batch_size_limit=batch_size_limit,
+        auto_split=auto_split,
+    )
+    for idx, chunk in enumerate(chunks, start=1):
         bid = db.create_batch(
             job_id=job_id,
             batch_number=idx,
@@ -113,17 +142,57 @@ def plan_migration(
         "job_id": job_id,
         "engine": resolved_engine,
         "verify_mode": resolved_mode,
+        "auto_split": bool(auto_split),
+        "batch_size_limit": batch_size_limit,
         "total_items": len(items),
         "batch_ids": batches_created,
     }
+
+
+def apply_job_options_policy(
+    db: MigrationStateDB,
+    job: dict[str, Any],
+    requested_options: dict[str, Any],
+    override_job_settings: bool = False,
+    update_job_settings: bool = False,
+) -> dict[str, Any]:
+    """
+    Resolve effective job options against saved job['options']:
+    - override_job_settings=False and update_job_settings=False: use saved job options.
+    - override_job_settings=True and update_job_settings=False: use requested_options for this run only.
+    - update_job_settings=True: apply requested_options and persist them permanently in the job.
+    """
+    saved = dict(job.get("options") or {})
+    if "verify_mode" not in saved:
+        saved["verify_mode"] = job.get("verify_mode", "checksum")
+
+    if not override_job_settings and not update_job_settings:
+        return saved
+
+    merged = dict(saved)
+    for k, v in requested_options.items():
+        if v is not None:
+            merged[k] = v
+
+    if update_job_settings:
+        db.update_job_options(
+            job["id"],
+            merged,
+            verify_mode=merged.get("verify_mode"),
+        )
+    return merged
 
 
 def execute_batches(
     db: MigrationStateDB,
     job_id: Optional[int] = None,
     verify_mode: Optional[str] = None,
-    strict_post_batch: bool = False,
-    drive_server_side: bool = True,
+    strict_post_batch: Optional[bool] = None,
+    drive_server_side: Optional[bool] = None,
+    override_job_settings: bool = False,
+    update_job_settings: bool = False,
+    single_batch: bool = False,
+    export_json_path: Optional[str] = None,
     dry_run: bool = False,
     credentials_file: Optional[str] = None,
     rclone_config: Optional[str] = None,
@@ -145,6 +214,21 @@ def execute_batches(
     if not job:
         raise ValueError(f"Job {target_job_id} not found.")
 
+    effective_opts = apply_job_options_policy(
+        db=db,
+        job=job,
+        requested_options={
+            "verify_mode": verify_mode,
+            "strict_post_batch": strict_post_batch,
+            "drive_server_side": drive_server_side,
+        },
+        override_job_settings=override_job_settings,
+        update_job_settings=update_job_settings,
+    )
+    eff_mode_override = effective_opts.get("verify_mode") if (override_job_settings or update_job_settings or verify_mode) else None
+    eff_strict = bool(effective_opts.get("strict_post_batch", False))
+    eff_server_side = bool(effective_opts.get("drive_server_side", True))
+
     batches = db.list_batches(job_id=target_job_id)
     results: list[dict[str, Any]] = []
     halted_at_batch: Optional[int] = None
@@ -155,7 +239,7 @@ def execute_batches(
             if ok:
                 continue
 
-        active_mode = verify_mode or batch["verify_mode"]
+        active_mode = eff_mode_override or batch["verify_mode"]
         engine = batch["engine"]
         if engine == "drive_api":
             client = drive_client or DriveAPIClient.from_credentials(credentials_file)
@@ -165,7 +249,7 @@ def execute_batches(
                 batch_id=batch["id"],
                 dest_root_id=batch["dest_root"] or job["dest_root"],
                 verify_mode=active_mode,
-                strict_post_batch=strict_post_batch,
+                strict_post_batch=eff_strict,
                 resume_dedup=True,
                 dry_run=dry_run,
             )
@@ -178,14 +262,16 @@ def execute_batches(
                 source_root=batch["source_root"] or job["source_root"],
                 dest_root=batch["dest_root"] or job["dest_root"],
                 verify_mode=active_mode,
-                strict_post_batch=strict_post_batch,
-                drive_server_side=drive_server_side,
+                strict_post_batch=eff_strict,
+                drive_server_side=eff_server_side,
                 resume_dedup=True,
                 dry_run=dry_run,
             )
         results.append(res)
 
         if dry_run:
+            if single_batch:
+                break
             continue
 
         can_advance, reason = db.can_advance_batch(batch["id"])
@@ -194,10 +280,19 @@ def execute_batches(
             results[-1]["gate_blocked_reason"] = reason
             break
 
+        if single_batch:
+            break
+
+    exported_info = None
+    if export_json_path:
+        exported_info = db.export_to_json(json_path=export_json_path, job_id=target_job_id)
+
     return {
         "job_id": target_job_id,
+        "effective_options": effective_opts,
         "batches_processed": results,
         "halted_at_batch": halted_at_batch,
+        "exported_json": exported_info,
     }
 
 
@@ -208,8 +303,12 @@ def run_migration(
     engine: str = "auto",
     verify_mode: str = "auto",
     batch_size: int = 100,
+    batch_size_limit: str = "",
+    auto_split: bool = True,
     strict_post_batch: bool = False,
     drive_server_side: bool = True,
+    single_batch: bool = False,
+    export_json_path: Optional[str] = None,
     dry_run: bool = False,
     credentials_file: Optional[str] = None,
     rclone_config: Optional[str] = None,
@@ -224,6 +323,10 @@ def run_migration(
         engine=engine,
         verify_mode=verify_mode,
         batch_size=batch_size,
+        batch_size_limit=batch_size_limit,
+        auto_split=auto_split,
+        strict_post_batch=strict_post_batch,
+        drive_server_side=drive_server_side,
         credentials_file=credentials_file,
         rclone_config=rclone_config,
         drive_client=drive_client,
@@ -236,6 +339,9 @@ def run_migration(
         verify_mode=plan_info["verify_mode"],
         strict_post_batch=strict_post_batch,
         drive_server_side=drive_server_side,
+        override_job_settings=True,
+        single_batch=single_batch,
+        export_json_path=export_json_path,
         dry_run=dry_run,
         credentials_file=credentials_file,
         rclone_config=rclone_config,
@@ -331,6 +437,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--dest", required=True, help="Destination Shared Drive/folder ID or rclone remote:path")
     p_plan.add_argument("--engine", default="auto", choices=["auto", "drive_api", "rclone"])
     p_plan.add_argument("--batch-size", type=int, default=100)
+    p_plan.add_argument("--batch-size-limit", default="", help="Max bytes per batch, e.g. '50 GB'")
+    p_plan.add_argument("--no-auto-split", action="store_true", help="Keep all items in a single batch")
 
     p_run = sub.add_parser("run", help="Plan (if --source/--dest given) and execute batches")
     _add_common_flags(p_run)
@@ -339,8 +447,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--job-id", type=int, default=None)
     p_run.add_argument("--engine", default="auto", choices=["auto", "drive_api", "rclone"])
     p_run.add_argument("--batch-size", type=int, default=100)
+    p_run.add_argument("--batch-size-limit", default="")
+    p_run.add_argument("--no-auto-split", action="store_true")
     p_run.add_argument("--strict-post-batch", action="store_true")
     p_run.add_argument("--no-server-side", action="store_true")
+    p_run.add_argument("--override-job-settings", action="store_true")
+    p_run.add_argument("--update-job-settings", action="store_true")
+    p_run.add_argument("--single-batch", action="store_true")
+    p_run.add_argument("--export-json", default=None)
     p_run.add_argument("--dry-run", action="store_true")
 
     p_resume = sub.add_parser("resume", help="Resume an interrupted job with pre-copy deduplication")
@@ -348,6 +462,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--job-id", type=int, default=None)
     p_resume.add_argument("--strict-post-batch", action="store_true")
     p_resume.add_argument("--no-server-side", action="store_true")
+    p_resume.add_argument("--override-job-settings", action="store_true")
+    p_resume.add_argument("--update-job-settings", action="store_true")
+    p_resume.add_argument("--single-batch", action="store_true")
+    p_resume.add_argument("--export-json", default=None)
     p_resume.add_argument("--dry-run", action="store_true")
 
     p_audit = sub.add_parser("audit", help="Deferred verification of COPIED_UNVERIFIED batches")
@@ -387,6 +505,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             engine=args.engine,
             verify_mode=args.verify_mode,
             batch_size=args.batch_size,
+            batch_size_limit=args.batch_size_limit,
+            auto_split=not args.no_auto_split,
             credentials_file=args.credentials,
             rclone_config=args.rclone_config,
         )
@@ -399,8 +519,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                 engine=args.engine,
                 verify_mode=args.verify_mode,
                 batch_size=args.batch_size,
+                batch_size_limit=args.batch_size_limit,
+                auto_split=not args.no_auto_split,
                 strict_post_batch=args.strict_post_batch,
                 drive_server_side=not args.no_server_side,
+                single_batch=args.single_batch,
+                export_json_path=args.export_json,
                 dry_run=args.dry_run,
                 credentials_file=args.credentials,
                 rclone_config=args.rclone_config,
@@ -414,6 +538,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 verify_mode=override_mode,
                 strict_post_batch=args.strict_post_batch,
                 drive_server_side=not args.no_server_side,
+                override_job_settings=args.override_job_settings,
+                update_job_settings=args.update_job_settings,
+                single_batch=args.single_batch,
+                export_json_path=args.export_json,
                 dry_run=args.dry_run,
                 credentials_file=args.credentials,
                 rclone_config=args.rclone_config,
@@ -427,6 +555,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             verify_mode=override_mode,
             strict_post_batch=args.strict_post_batch,
             drive_server_side=not args.no_server_side,
+            override_job_settings=args.override_job_settings,
+            update_job_settings=args.update_job_settings,
+            single_batch=args.single_batch,
+            export_json_path=args.export_json,
             dry_run=args.dry_run,
             credentials_file=args.credentials,
             rclone_config=args.rclone_config,

@@ -22,7 +22,12 @@ from migration.rclone_engine import (
     build_rclone_copy_cmd,
     run_rclone_batch,
 )
-from migration.state_db import MigrationStateDB, resolve_verify_mode
+from migration.state_db import (
+    MigrationStateDB,
+    parse_size_limit,
+    resolve_verify_mode,
+    split_items_into_batches,
+)
 from migration.verifier import DRIVE_METADATA_FIELDS
 
 
@@ -561,10 +566,44 @@ class MigrationTests(unittest.TestCase):
         exp = db.export_to_json(json_path)
         self.assertEqual(exp["items"], 1)
 
-        # Execute notebook Cell 1 in Status mode against exported JSON
-        ns = {"Migration_JSON_Path": json_path}
+        # Execute notebook Cell 0 shared helpers + Cell 1 in Status mode against exported JSON
+        cell0_src = "".join(nb["cells"][0]["source"])
+        shared_start = cell0_src.index("# ---- Shared Migration Constants & Helpers")
+        shared_end = cell0_src.index("# Assuming these helper functions/regexes exist in your environment")
+        shared_block = cell0_src[shared_start:shared_end]
+        shared_block = shared_block.replace("Upload_Job_JSON", "False")
+        # Build clean namespace with stdlib imports used by shared block
+        ns = {
+            "os": os,
+            "re": __import__("re"),
+            "json": json,
+            "hashlib": __import__("hashlib"),
+            "mimetypes": __import__("mimetypes"),
+            "subprocess": __import__("subprocess"),
+            "tempfile": __import__("tempfile"),
+            "datetime": __import__("datetime").datetime,
+            "timezone": __import__("datetime").timezone,
+            "colab_files": None,
+            "Migration_JSON_Path": json_path,
+        }
+        # Only execute up to `migration_job_state = None`
+        shared_defs_only = shared_block.split("migration_job_state = None")[0]
+        exec(compile(shared_defs_only, "cell0_shared.py", "exec"), ns)
         exec(compile(second_cell_src, "cell1.py", "exec"), ns)
         self.assertEqual(len(ns["_state"].get_unverified_items()), 1)
+
+        # Verify Drive cell (Cell 1) is cleanly separated from rclone
+        self.assertNotIn("rclone", second_cell_src.lower())
+        self.assertNotIn("Rclone_Config", second_cell_src)
+
+        # Verify Rcl0ne Batch Migration cell (Cell 8) exists and has required controls
+        rclone_cell_src = "".join(nb["cells"][8]["source"])
+        self.assertIn("Rcl0ne Batch Migration", rclone_cell_src)
+        self.assertIn("Auto_Split", rclone_cell_src)
+        self.assertIn("Override_Job_Settings", rclone_cell_src)
+        self.assertIn("Update_Job_Settings", rclone_cell_src)
+        ast.parse(rclone_cell_src)
+        exec(compile(rclone_cell_src, "cell8.py", "exec"), dict(ns))
 
         # Re-import JSON into a fresh SQLite database
         db2_path = os.path.join(self.tmp.name, "reimported.db")
@@ -572,6 +611,79 @@ class MigrationTests(unittest.TestCase):
         imp = db2.import_from_json(json_path)
         self.assertEqual(imp["items_imported"], 1)
         self.assertEqual(len(db2.get_unverified_items()), 1)
+
+    def test_auto_split_and_single_batch_resume_with_options_policy(self) -> None:
+        self.assertEqual(parse_size_limit("1 KB"), 1024)
+        self.assertEqual(parse_size_limit("2 MB"), 2 * 1024 * 1024)
+        items = [
+            {"name": "f1", "size": 600},
+            {"name": "f2", "size": 600},
+            {"name": "f3", "size": 600},
+        ]
+        # Auto-split by 1000 bytes -> 3 batches of 1 file each
+        split_by_bytes = split_items_into_batches(items, batch_size=100, batch_size_limit="1000 B", auto_split=True)
+        self.assertEqual([len(b) for b in split_by_bytes], [1, 1, 1])
+        # auto_split=False -> 1 single batch
+        no_split = split_items_into_batches(items, batch_size=1, batch_size_limit="100 B", auto_split=False)
+        self.assertEqual([len(b) for b in no_split], [3])
+
+        files = {
+            "f1": {"id": "f1", "name": "a.bin", "mimeType": "application/octet-stream", "size": "600", "md5Checksum": "m1", "parents": ["src"], "trashed": False},
+            "f2": {"id": "f2", "name": "b.bin", "mimeType": "application/octet-stream", "size": "600", "md5Checksum": "m2", "parents": ["src"], "trashed": False},
+        }
+        client = FakeDriveClient(files, {"src": [files["f1"], files["f2"]], "dst": []})
+        json_out = os.path.join(self.tmp.name, "checkpoint.json")
+
+        # Plan & run ONLY batch 1 with auto_split by 1000 B, exporting JSON after batch 1
+        res1 = migrate.run_migration(
+            source="src",
+            dest="dst",
+            db_path=self.db_path,
+            engine="drive_api",
+            verify_mode="checksum",
+            batch_size=100,
+            batch_size_limit="1000 B",
+            auto_split=True,
+            single_batch=True,
+            export_json_path=json_out,
+            drive_client=client,
+        )
+        self.assertEqual(len(res1["plan"]["batch_ids"]), 2)
+        self.assertEqual(len(res1["execution"]["batches_processed"]), 1)
+        self.assertTrue(os.path.isfile(json_out))
+
+        # Import ONLY from the downloaded checkpoint JSON into a brand new DB and resume batch 2
+        fresh_db_path = os.path.join(self.tmp.name, "fresh.db")
+        fresh_db = MigrationStateDB(fresh_db_path)
+        fresh_db.import_from_json(json_out)
+
+        # Temporary override (override_job_settings=True, update_job_settings=False)
+        res2 = migrate.execute_batches(
+            db=fresh_db,
+            verify_mode="size",
+            override_job_settings=True,
+            update_job_settings=False,
+            single_batch=True,
+            export_json_path=json_out,
+            drive_client=client,
+        )
+        self.assertEqual(res2["effective_options"]["verify_mode"], "size")
+        # Saved job verify_mode must remain 'checksum'
+        self.assertEqual(fresh_db.get_latest_job()["options"]["verify_mode"], "checksum")
+
+        # Permanent update (update_job_settings=True)
+        fresh_db2 = MigrationStateDB(fresh_db_path)
+        res3 = migrate.execute_batches(
+            db=fresh_db2,
+            verify_mode="size",
+            override_job_settings=True,
+            update_job_settings=True,
+            export_json_path=json_out,
+            drive_client=client,
+        )
+        self.assertEqual(fresh_db2.get_latest_job()["options"]["verify_mode"], "size")
+        exported_payload = json.loads(Path(json_out).read_text(encoding="utf-8"))
+        self.assertEqual(exported_payload["jobs"][0]["options"]["verify_mode"], "size")
 
 
 if __name__ == "__main__":
