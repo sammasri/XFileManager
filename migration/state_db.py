@@ -1030,8 +1030,52 @@ class MigrationStateDB:
             payload = json.load(f)
 
         jobs = payload.get("jobs", [])
-        batches = payload.get("batches", [])
-        items = payload.get("items", [])
+        jmap = {j["id"]: j for j in jobs if "id" in j}
+        batches = []
+        for b in payload.get("batches", []):
+            jb = jmap.get(b.get("job_id")) or {}
+            if not b.get("source_root") and jb.get("source_root"):
+                b = {**b, "source_root": jb["source_root"]}
+            if not b.get("dest_root") and jb.get("dest_root"):
+                b = {**b, "dest_root": jb["dest_root"]}
+            batches.append(b)
+        if "items_rows" in payload:
+            tbl = payload.get("tables") or {}
+            dirs = tbl.get("dirs") or [""]
+            mimes = tbl.get("mimes") or [""]
+            perms_tbl = tbl.get("perms") or []
+            statuses = tbl.get("statuses") or ["PENDING", "COPIED", "VERIFIED", "COPIED_UNVERIFIED", "FAILED", "MANUAL_REVIEW", "DEFERRED_API"]
+            vmethods = tbl.get("v_methods") or ["", "checksum", "size", "metadata_only", "skipped"]
+            pstatuses = tbl.get("p_statuses") or ["NONE", "PENDING", "APPLIED", "PARTIAL", "FAILED"]
+            items = []
+            for r in payload.get("items_rows", []):
+                n = len(r)
+                d_str = dirs[r[2]] if r[2] >= 0 else ""
+                name = r[3]
+                p_idx = r[9]
+                perms = perms_tbl[p_idx] if (p_idx is not None and 0 <= p_idx < len(perms_tbl)) else []
+                items.append({
+                    "id": r[0],
+                    "batch_id": r[1],
+                    "relative_path": f"{d_str}/{name}" if d_str else name,
+                    "name": name,
+                    "mime_type": (mimes[r[4]] or None) if r[4] >= 0 else None,
+                    "is_native_doc": int(r[5]),
+                    "source_id": r[6] or None,
+                    "size": r[7],
+                    "source_md5": r[8] or None,
+                    "permissions": perms,
+                    "status": statuses[r[10]] if n > 10 else "PENDING",
+                    "verified_method": (vmethods[r[11]] or None) if n > 11 else None,
+                    "permissions_status": pstatuses[r[12]] if n > 12 else ("PENDING" if perms else "NONE"),
+                    "dest_id": (r[13] or None) if n > 13 else None,
+                    "dest_parent_id": (r[14] or None) if n > 14 else None,
+                    "dest_md5": (r[15] or None) if n > 15 else None,
+                    "permissions_error": (r[16] or None) if n > 16 else None,
+                    "error_message": (r[17] or None) if n > 17 else None,
+                })
+        else:
+            items = payload.get("items", [])
 
         with self.connect() as conn:
             if replace:

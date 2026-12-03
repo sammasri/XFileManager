@@ -1112,8 +1112,10 @@ class _DriveAPIClient:
         c1_plan = c1_plan.replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")
         exec(compile(c1_plan, "cell1_plan_dir.py", "exec"), dict(ns))
         saved_drive = json.loads(Path(json_drive).read_text(encoding="utf-8"))
+        self.assertEqual(saved_drive["schema_version"], 2)
         self.assertEqual(saved_drive["jobs"][0]["options"]["transfer_method"], "SourceDir -> Dest/")
-        self.assertEqual(saved_drive["items"][0]["relative_path"], "FolderA/doc.bin")
+        hydrated_drive = ns["JsonMigrationState"](json_drive)
+        self.assertEqual(hydrated_drive.data["items"][0]["relative_path"], "FolderA/doc.bin")
 
         # Cell 8 rclone Plan under "SourceDir -> Dest/" resolves batch dest_root to remote:Dest/FolderA
         json_rclone = os.path.join(self.tmp.name, "rclone_dir_state.json")
@@ -1126,10 +1128,12 @@ class _DriveAPIClient:
         )
         exec(compile(c8_plan, "cell8_plan_dir.py", "exec"), dict(ns))
         saved_rc = json.loads(Path(json_rclone).read_text(encoding="utf-8"))
+        self.assertEqual(saved_rc["schema_version"], 2)
         self.assertEqual(saved_rc["jobs"][0]["dest_root"], "sdrive:Dest")
         self.assertEqual(saved_rc["jobs"][0]["options"]["transfer_method"], "SourceDir -> Dest/")
         self.assertEqual(saved_rc["batches"][0]["dest_root"], "sdrive:Dest/FolderA")
-        self.assertEqual(saved_rc["items"][0]["relative_path"], "Sub/a.bin")
+        hydrated_rc = ns["JsonMigrationState"](json_rclone)
+        self.assertEqual(hydrated_rc.data["items"][0]["relative_path"], "Sub/a.bin")
 
         # Cell 1 "Plan and Start" forces fresh Plan and immediately runs Batch #1 (leaving Batch #2 PLANNED)
         self.assertIn('"Plan and Start"', cell1_src)
@@ -1288,6 +1292,326 @@ class _DriveAPIClient:
         ns["_mig_time"].sleep = lambda _s: None
         self.assertEqual(client._exec(_FakeReq(_flaky)), {"ok": True})
         self.assertEqual(attempts["n"], 2)
+
+    def test_compact_v2_auto_upgrade_from_v1_batch4_and_split_report(self) -> None:
+        nb_path = Path(__file__).resolve().parent.parent / "xfilemanager.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        cell0_src = "".join(nb["cells"][0]["source"])
+        cell1_src = "".join(nb["cells"][1]["source"])
+
+        shared_start = cell0_src.index("# ---- Shared Migration Constants & Helpers")
+        shared_end = cell0_src.index("# Assuming these helper functions/regexes exist in your environment")
+        shared_defs = cell0_src[shared_start:shared_end].split("migration_job_state = None")[0]
+
+        ns = {
+            "os": os,
+            "re": __import__("re"),
+            "json": json,
+            "hashlib": __import__("hashlib"),
+            "mimetypes": __import__("mimetypes"),
+            "subprocess": __import__("subprocess"),
+            "tempfile": __import__("tempfile"),
+            "datetime": __import__("datetime").datetime,
+            "timezone": __import__("datetime").timezone,
+            "colab_files": None,
+            "drive": None,
+        }
+        exec(compile(shared_defs, "cell0_shared.py", "exec"), ns)
+
+        # Build a realistic legacy schema_version=1 verbose JSON at Batch 4 (batches 1..4 DONE, batch 5 PLANNED)
+        perms = [
+            {"type": "user", "role": "writer", "emailAddress": "editor1@example.com"},
+            {"type": "user", "role": "writer", "emailAddress": "editor2@example.com"},
+            {"type": "group", "role": "reader", "emailAddress": "archive@example.com"},
+        ]
+        v1_items = []
+        v1_batches = []
+        iid = 1
+        for bnum in range(1, 6):
+            done_b = bnum <= 4
+            v1_batches.append({
+                "id": bnum,
+                "job_id": 1,
+                "batch_number": bnum,
+                "engine": "drive_api",
+                "verify_mode": "checksum",
+                "status": "DONE" if done_b else "PLANNED",
+                "source_root": "1SrcFolderId",
+                "dest_root": "1DstFolderId",
+                "total_bytes": 100 * 1024,
+                "item_count": 100,
+                "error_message": None,
+                "created_at": "2026-12-03T12:00:00+00:00",
+                "updated_at": "2026-12-03T12:00:00+00:00",
+            })
+            for k in range(100):
+                fname = f"vid_{bnum}_{k:03d}.mp4"
+                v1_items.append({
+                    "id": iid,
+                    "batch_id": bnum,
+                    "relative_path": f"ملفات غراس الخير/مجلد فرعي طويل للاختبار/{fname}",
+                    "name": fname,
+                    "mime_type": "video/mp4",
+                    "is_native_doc": 0,
+                    "source_id": f"1SrcItemId_{iid:05d}_abcdefghijk",
+                    "source_parent_id": "1SrcSubId",
+                    "dest_id": f"1DstItemId_{iid:05d}_abcdefghijk" if done_b else None,
+                    "dest_parent_id": "1DstSubId" if done_b else None,
+                    "size": 1024,
+                    "source_md5": "d41d8cd98f00b204e9800998ecf8427e",
+                    "dest_md5": "d41d8cd98f00b204e9800998ecf8427e" if done_b else None,
+                    "verified_method": "checksum" if done_b else None,
+                    "status": "VERIFIED" if done_b else "PENDING",
+                    "permissions": perms,
+                    "permissions_status": "APPLIED" if done_b else "PENDING",
+                    "permissions_error": None,
+                    "error_message": None,
+                    "created_at": "2026-12-03T12:00:00+00:00",
+                    "updated_at": "2026-12-03T12:00:00+00:00",
+                })
+                iid += 1
+
+        baseline = ns["compute_job_baseline"](v1_items, total_batches=5)
+        v1_payload = {
+            "schema_version": 1,
+            "exported_at": "2026-12-03T12:00:00+00:00",
+            "jobs": [{
+                "id": 1,
+                "source_root": "1SrcFolderId",
+                "dest_root": "1DstFolderId",
+                "engine": "drive_api",
+                "verify_mode": "checksum",
+                "is_local_source": 0,
+                "options": {"verify_mode": "checksum", "transfer_method": "SourceDir -> Dest/", "preserve_sharing": False, "baseline": baseline},
+                "baseline": baseline,
+            }],
+            "batches": v1_batches,
+            "items": v1_items,
+        }
+        state_path = os.path.join(self.tmp.name, "batch4_migration_state.json")
+        Path(state_path).write_text(json.dumps(v1_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        v1_size = os.path.getsize(state_path)
+
+        stub_cls = '''
+class _DriveAPIClient:
+    def __init__(self, creds_file=None):
+        self._fcache = {}
+    def ensure_folder(self, parent_id, name):
+        return f"dir_{name}"
+    def list_folder(self, fid, include_permissions=False):
+        return []
+    def copy_file(self, src_id, dst_parent_id, name):
+        return {
+            "id": f"dst_{src_id}",
+            "name": name,
+            "mimeType": "video/mp4",
+            "size": "1024",
+            "md5Checksum": "d41d8cd98f00b204e9800998ecf8427e",
+            "parents": [dst_parent_id],
+            "trashed": False,
+        }
+'''
+        c1_run5 = (
+            cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"')
+            .replace('Source = ""', 'Source = "/content/drive/MyDrive/ملفات غراس الخير"')
+            .replace('Destination = ""', 'Destination = "/content/drive/Shareddrives/Team/Migration"')
+            .replace("Preserve_Sharing = True", "Preserve_Sharing = False")
+            .replace('State_JSON = ""', f'State_JSON = {json.dumps(state_path)}')
+            .replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")
+        )
+        ns["Migration_JSON_Path"] = state_path
+        exec(compile(c1_run5, "cell1_batch5.py", "exec"), dict(ns))
+
+        v2_size = os.path.getsize(state_path)
+        # Compact v2 JSON must be dramatically smaller than verbose v1 JSON (>75% smaller)
+        self.assertLess(v2_size, v1_size * 0.25)
+
+        raw_v2 = json.loads(Path(state_path).read_text(encoding="utf-8"))
+        self.assertEqual(raw_v2["schema_version"], 2)
+        self.assertIn("items_rows", raw_v2)
+        self.assertEqual(len(raw_v2["tables"]["perms"]), 1)  # 500 duplicate permission lists deduplicated to 1!
+
+        report_path = ns["default_report_path_for_state"](state_path)
+        self.assertTrue(os.path.isfile(report_path))
+        report_json = json.loads(Path(report_path).read_text(encoding="utf-8"))
+        self.assertEqual(report_json["report_type"], "FINAL_JOB_REPORT")
+        self.assertEqual(report_json["consistency_report"]["status"], "CONSISTENT_COMPLETE")
+        self.assertEqual(report_json["consistency_report"]["transferred"]["verified_items"], 500)
+
+        # Verify SQLite MigrationStateDB.import_from_json reads compact schema_version=2 seamlessly
+        imp_db = MigrationStateDB(os.path.join(self.tmp.name, "imported_v2.db"))
+        imp_res = imp_db.import_from_json(state_path, replace=True)
+        self.assertEqual(imp_res["items_imported"], 500)
+
+    def test_rsync_hybrid_mode_defers_docs_and_sharing_to_end(self) -> None:
+        nb_path = Path(__file__).resolve().parent.parent / "xfilemanager.ipynb"
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        cell0_src = "".join(nb["cells"][0]["source"])
+        cell1_src = "".join(nb["cells"][1]["source"])
+
+        shared_start = cell0_src.index("# ---- Shared Migration Constants & Helpers")
+        shared_end = cell0_src.index("# Assuming these helper functions/regexes exist in your environment")
+        shared_defs = cell0_src[shared_start:shared_end].split("migration_job_state = None")[0]
+
+        src_mount = os.path.join(self.tmp.name, "src_mount", "FolderA")
+        dst_mount = os.path.join(self.tmp.name, "dst_mount")
+        os.makedirs(os.path.join(src_mount, "Sub"), exist_ok=True)
+        os.makedirs(dst_mount, exist_ok=True)
+        Path(os.path.join(src_mount, "Sub", "one.bin")).write_bytes(b"12345")
+        Path(os.path.join(src_mount, "two.bin")).write_bytes(b"12345678")
+
+        import shutil
+        real_subprocess = __import__("subprocess")
+
+        class _FakeSubprocess:
+            CalledProcessError = real_subprocess.CalledProcessError
+            PIPE = real_subprocess.PIPE
+            @staticmethod
+            def run(cmd, **kwargs):
+                if cmd and cmd[0] == "rsync":
+                    m_idx = cmd.index("--files-from")
+                    mfile = cmd[m_idx + 1]
+                    s_dir = cmd[-2]
+                    d_dir = cmd[-1]
+                    for rel in Path(mfile).read_text(encoding="utf-8").splitlines():
+                        rel = rel.strip()
+                        if not rel:
+                            continue
+                        sp = os.path.join(s_dir, rel)
+                        dp = os.path.join(d_dir, rel)
+                        os.makedirs(os.path.dirname(dp), exist_ok=True)
+                        shutil.copy2(sp, dp)
+                    class _Res:
+                        returncode = 0
+                        stdout = ""
+                        stderr = ""
+                    return _Res()
+                return real_subprocess.run(cmd, **kwargs)
+
+        ns = {
+            "os": os,
+            "re": __import__("re"),
+            "json": json,
+            "hashlib": __import__("hashlib"),
+            "mimetypes": __import__("mimetypes"),
+            "subprocess": _FakeSubprocess,
+            "tempfile": __import__("tempfile"),
+            "datetime": __import__("datetime").datetime,
+            "timezone": __import__("datetime").timezone,
+            "colab_files": None,
+            "drive": None,
+        }
+        exec(compile(shared_defs, "cell0_shared.py", "exec"), ns)
+
+        state_path = os.path.join(self.tmp.name, "rsync_hybrid_state.json")
+        state = ns["JsonMigrationState"](state_path)
+        items = [
+            {
+                "relative_path": "FolderA/Sub/one.bin",
+                "name": "one.bin",
+                "mime_type": "application/octet-stream",
+                "is_native_doc": 0,
+                "source_id": "id_one",
+                "size": 5,
+                "permissions": [{"type": "user", "role": "writer", "emailAddress": "alice@example.com"}],
+                "status": "PENDING",
+            },
+            {
+                "relative_path": "FolderA/Sheet1",
+                "name": "Sheet1",
+                "mime_type": "application/vnd.google-apps.spreadsheet",
+                "is_native_doc": 1,
+                "source_id": "id_sheet",
+                "size": None,
+                "permissions": [{"type": "user", "role": "reader", "emailAddress": "bob@example.com"}],
+                "status": "PENDING",
+            },
+            {
+                "relative_path": "FolderA/two.bin",
+                "name": "two.bin",
+                "mime_type": "application/octet-stream",
+                "is_native_doc": 0,
+                "source_id": "id_two",
+                "size": 8,
+                "permissions": [{"type": "user", "role": "writer", "emailAddress": "alice@example.com"}],
+                "status": "PENDING",
+            },
+        ]
+        baseline = ns["compute_job_baseline"](items, total_batches=2)
+        with state.batch_transaction():
+            jid = state.create_job(
+                "src_drive_id",
+                "dst_drive_id",
+                "drive_api",
+                "size",
+                options={
+                    "verify_mode": "size",
+                    "transfer_method": "SourceDir -> Dest/",
+                    "preserve_sharing": True,
+                    "source_mount_path": src_mount,
+                    "dest_mount_path": dst_mount,
+                    "baseline": baseline,
+                },
+            )
+            b1 = state.create_batch(jid, 1, "drive_api", "size", "src_drive_id", "dst_drive_id")
+            state.add_items(b1, items[:2])  # one.bin + Sheet1
+            b2 = state.create_batch(jid, 2, "drive_api", "size", "src_drive_id", "dst_drive_id")
+            state.add_items(b2, items[2:])  # two.bin
+
+        api_events = {"copies": [], "perms": []}
+
+        stub_cls = '''
+class _DriveAPIClient:
+    def __init__(self, creds_file=None):
+        self._fcache = {}
+    def ensure_folder(self, parent_id, name):
+        return f"{parent_id}/{name}"
+    def copy_file(self, src_id, dst_parent_id, name):
+        _api_events["copies"].append((src_id, dst_parent_id, name))
+        return {"id": f"copied_{src_id}", "name": name, "mimeType": "application/vnd.google-apps.spreadsheet", "parents": [dst_parent_id], "trashed": False}
+    def list_folder(self, fid, include_permissions=False):
+        if fid.endswith("FolderA/Sub"):
+            return [{"id": "drv_one", "name": "one.bin", "mimeType": "application/octet-stream", "size": "5"}]
+        if fid.endswith("FolderA"):
+            return [{"id": "drv_two", "name": "two.bin", "mimeType": "application/octet-stream", "size": "8"}]
+        return []
+    def list_permissions(self, fid):
+        return []
+    def create_permission(self, fid, perm_body, send_notification_email=False):
+        _api_events["perms"].append((fid, perm_body["emailAddress"], perm_body["role"]))
+        return {"id": "p1"}
+'''
+        ns["_api_events"] = api_events
+        ns["Migration_JSON_Path"] = state_path
+
+        # Step 1: Run Batch 1 in rsync hybrid mode -> copies one.bin via rsync, defers Sheet1, makes ZERO Google API calls!
+        c1_b1 = (
+            cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"')
+            .replace('Copy_Method = "Drive API (Default)"', 'Copy_Method = "rsync + Drive API (Docs & Sharing at End)"')
+            .replace('State_JSON = ""', f'State_JSON = {json.dumps(state_path)}')
+            .replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")
+        )
+        exec(compile(c1_b1, "cell1_rsync_b1.py", "exec"), dict(ns))
+        self.assertEqual(len(api_events["copies"]), 0)
+        self.assertEqual(len(api_events["perms"]), 0)
+        st_after_b1 = ns["JsonMigrationState"](state_path)
+        self.assertEqual([b["status"] for b in st_after_b1.list_batches(jid)], ["DONE", "PLANNED"])
+        self.assertEqual(len(st_after_b1.get_deferred_api_items(jid)), 1)
+
+        # Step 2: Run Batch 2 (final batch) -> copies two.bin via rsync AND automatically runs Grouped Google API Pass at the end!
+        exec(compile(c1_b1, "cell1_rsync_b2.py", "exec"), dict(ns))
+        self.assertEqual(len(api_events["copies"]), 1)
+        self.assertEqual(api_events["copies"][0][0], "id_sheet")
+        self.assertEqual(
+            set(api_events["perms"]),
+            {
+                ("copied_id_sheet", "bob@example.com", "reader"),
+                ("drv_one", "alice@example.com", "writer"),
+                ("drv_two", "alice@example.com", "writer"),
+            },
+        )
+        st_final = ns["JsonMigrationState"](state_path)
+        self.assertEqual(st_final.get_consistency_report(jid)["status"], "CONSISTENT_COMPLETE")
 
 
 if __name__ == "__main__":
