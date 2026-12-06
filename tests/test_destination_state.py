@@ -214,23 +214,53 @@ class DestinationStateTests(unittest.TestCase):
         self.assertIn("[Transfer Report] Transferred: 14.65 KB / 14.65 KB (100.0%)", out)
         self.assertIn("[Transfer Report] Destination state: saved", out)
 
-    def test_config_source_dropdown_replaces_override_checkboxes(self):
-        self.assertIn('Config_Source = "0 - Job file" #@param ["0 - Job file", "1 - Settings below"]', self.cell1)
-        self.assertNotIn('Override_Job_Settings = False #@param', self.cell1)
-        self.assertNotIn('Update_Job_Settings = False #@param', self.cell1)
+    def test_form_rows_job_source_and_config_source(self):
+        lines = [ln for ln in self.cell1.splitlines() if "#@param" in ln or ln.startswith("#@markdown ###")]
+        names = [ln.split(" =")[0] if "#@param" in ln else ln for ln in lines]
+        self.assertEqual(names, [
+            "Operation", "#@markdown ### Job", "Job_Source", "Source", "Destination", "Transfer_Method", "State_JSON",
+            "#@markdown ### Settings source", "Config_Source",
+            "#@markdown ### Settings", "Copy_Method", "Verify_Mode", "Auto_Split", "Batch_Size", "Batch_Size_Limit", "Copy_Workers",
+            "Preserve_Sharing", "Notify_Shared_Users", "Strict_Post_Batch",
+            "#@markdown ### Run options", "Use_Folder_List_Audit", "Dry_Run", "Credentials_File",
+        ])
+        self.assertIn('Job_Source = "Loaded job" #@param ["Loaded job", "New job"]', self.cell1)
+        self.assertIn('Config_Source = "Job file" #@param ["Job file", "Settings below"]', self.cell1)
+        self.assertNotIn("Override_Job_Settings", self.cell1)
+        self.assertNotIn("Update_Job_Settings", self.cell1)
+
+    def test_config_source_job_file_keeps_saved_settings_and_settings_below_saves_them(self):
         self._source_tree(5)
         self._run("Plan")
-        ns, _ = self._run("Run Next Batch", batch_size=10)
+        ns, out = self._run("Run Next Batch", batch_size=10, workers=3)
         job = ns["_state"].get_latest_job()
-        self.assertFalse(ns["Override_Job_Settings"])
+        self.assertFalse(ns["_use_form_settings"])
         self.assertEqual(job["options"]["batch_size"], 2)
         self.assertEqual([b["item_count"] for b in ns["_state"].list_batches(job_id=job["id"])], [2, 2, 1])
-        ns, _ = self._run("Run Next Batch", batch_size=10, extra={'Config_Source = "0 - Job file"': 'Config_Source = "1 - Settings below"'})
+        self.assertIn(f"[Settings] Job file settings used for job {job['id']}; form values not applied: batch_size 10 (job 2); copy_workers 3 (job 4)", out)
+        self.assertIn("Workers: 4", out)
+        ns, out = self._run("Run Next Batch", batch_size=10, extra={'Config_Source = "Job file"': 'Config_Source = "Settings below"'})
         job = ns["_state"].get_latest_job()
-        self.assertTrue(ns["Override_Job_Settings"] and ns["Update_Job_Settings"])
+        self.assertTrue(ns["_use_form_settings"])
+        self.assertIn(f"[Settings] Settings below saved to job {job['id']}: batch_size 2 -> 10", out)
         self.assertEqual(job["options"]["batch_size"], 10)
         self.assertEqual([b["item_count"] for b in ns["_state"].list_batches(job_id=job["id"])], [2, 3])
         self.assertEqual(self._dest_files(), ["Sub/Deep/f2.bin", "Sub/f1.bin", "Sub/f4.bin", "f0.bin", "f3.bin"])
+
+    def test_loaded_job_is_continued_and_new_job_plans_again(self):
+        self._source_tree(5)
+        self._run("Run Next Batch")
+        ns, out = self._run("Plan and Start", extra={'Transfer_Method = "SourceDir Content -> Dest/"': 'Transfer_Method = "SourceDir -> Dest/"'})
+        self.assertEqual(len(ns["_state"].data["jobs"]), 1)
+        self.assertNotIn("Planned Job_ID", out)
+        self.assertIn("[Job] Job 1 keeps Transfer_Method 'SourceDir Content -> Dest/' (form: 'SourceDir -> Dest/')", out)
+        self.assertEqual([b["status"] for b in ns["_state"].list_batches(job_id=1)], ["DONE", "DONE", "DONE"])
+        ns, out = self._run("Plan")
+        self.assertIn("[Job] Job 1 already exists. Set Job_Source to New job to plan again.", out)
+        self.assertEqual(len(ns["_state"].data["jobs"]), 1)
+        ns, out = self._run("Plan", extra={'Job_Source = "Loaded job"': 'Job_Source = "New job"'})
+        self.assertEqual(len(ns["_state"].data["jobs"]), 2)
+        self.assertIn("Planned Job_ID: 2", out)
 
     def test_handled_drive_warnings_are_dropped(self):
         import logging
@@ -296,7 +326,7 @@ class DestinationStateTests(unittest.TestCase):
         self._source_tree(5)
         self._run("Plan and Start")
         os.remove(self.state_path)
-        ns, _ = self._run("Plan and Start")
+        ns, _ = self._run("Plan and Start", extra={'Job_Source = "Loaded job"': 'Job_Source = "New job"'})
         self.assertEqual(len(self._dest_files()), 5)
         cr = ns["_state"].get_consistency_report(ns["_state"].get_latest_job()["id"])
         self.assertEqual(cr["origin"]["existing"]["items"], 5)

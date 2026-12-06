@@ -1782,7 +1782,7 @@ class _DriveAPIClient:
             cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"')
             .replace("Batch_Size = 100", "Batch_Size = 600")
             .replace('Batch_Size_Limit = ""', 'Batch_Size_Limit = "200gb"')
-            .replace('Config_Source = "0 - Job file"', 'Config_Source = "1 - Settings below"')
+            .replace('Config_Source = "Job file"', 'Config_Source = "Settings below"')
             .replace("Preserve_Sharing = True", "Preserve_Sharing = False")
             .replace('State_JSON = ""', f'State_JSON = {json.dumps(state_path)}')
             .replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")

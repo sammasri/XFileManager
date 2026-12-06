@@ -5,7 +5,7 @@ Google Drive, Shared Drive, and `rclone` file management and batch migration too
 ## Structure
 - `xfilemanager.ipynb` — Standalone Google Colab notebook (zero external `.py` dependencies):
   - **Cell 0 (`Setups and Drive`)**: Mounts Drive, optionally uploads `migration_state.json` to resume a job, and defines shared migration helpers (`JsonMigrationState`, `split_items_into_batches`, `apply_job_options_policy`, `build_consistency_report`, verification helpers, and JSON download).
-  - **Cell 1 (`Drive & Shared Drive Migration`)**: Pure Google Drive / Shared Drive (Drive API v3 + local-to-Drive) migration with `Auto_Split`, `Batch_Size_Limit`, `Verify_Mode`, `Config_Source` (`0 - Job file` uses the job's saved settings; `1 - Settings below` applies the form settings, re-batches pending items and saves them to the job), job state kept in the destination, and a transfer report.
+  - **Cell 1 (`Drive & Shared Drive Migration`)**: Pure Google Drive / Shared Drive (Drive API v3 + local-to-Drive) migration with `Auto_Split`, `Batch_Size_Limit`, `Verify_Mode`, `Job_Source` / `Config_Source` (see below), job state kept in the destination, and a transfer report.
   - **Cell 8 (`Rcl0ne Batch Migration`)**: Dedicated `rclone` batch migration cell separated from Drive API management, sharing the same `Auto_Split`, `Verify_Mode`, JSON checkpoint download, and resume/override controls.
 - `migration/` — Python CLI and modular migration engine backed by SQLite (`migration_state.db`):
   - `migrate.py` — CLI (`plan`, `run`, `resume`, `audit`, `status`, `export-json`, `import-json`)
@@ -19,10 +19,21 @@ Google Drive, Shared Drive, and `rclone` file management and batch migration too
 | Operation | What it does |
 | --- | --- |
 | `Plan` | Crawls the source, splits it into batches and saves the job (locally and in the destination). |
-| `Plan and Start` | Plans, then runs every batch in turn until the job is done or a batch halts. |
+| `Plan and Start` | Plans (or continues the loaded job), then runs every batch in turn until the job is done or a batch halts. |
 | `Resume Job` | Continues an existing job through all remaining batches. `Run All Batches` and `Resume Next Batch` from older forms map here. |
 | `Run Next Batch` | Runs exactly one batch. |
 | `Sync Docs & Sharing`, `Audit`, `Consistency Report`, `Status`, `Show Unverified`, `Download State JSON` | As before; `Status`, `Audit` and `Consistency Report` load the job from the destination when the runtime has no local state. |
+
+## Cell 1 form
+| Row | Fields | On a loaded job |
+| --- | --- | --- |
+| Operation | `Operation` | |
+| Job | `Job_Source` (`Loaded job` default, `New job`), `Source`, `Destination`, `Transfer_Method`, `State_JSON` | Source, Destination and Transfer_Method define the job and are never changed; a differing `Transfer_Method` is reported as `[Job] Job N keeps Transfer_Method ...`. Destination (or `State_JSON`) is used to find the saved job. |
+| Settings source | `Config_Source` (`Job file` default, `Settings below`) | `Job file` runs with the job's saved settings and lists the form values it did not apply. `Settings below` applies the settings row, saves it to the job, lists each change (`old -> new`) and re-splits pending batches. |
+| Settings | `Copy_Method`, `Verify_Mode`, `Auto_Split`, `Batch_Size`, `Batch_Size_Limit`, `Copy_Workers`, `Preserve_Sharing`, `Notify_Shared_Users`, `Strict_Post_Batch` | Used only with `Settings below`. A new job always uses them. `Verify_Mode = auto` keeps the job's mode. |
+| Run options | `Use_Folder_List_Audit`, `Dry_Run`, `Credentials_File` | Apply to the current run. |
+
+With `Loaded job`, `Plan`, `Plan and Start` and `Run Next Batch` continue the job saved for the Destination and plan one only when none exists (`Plan` then just reports the existing job); `Resume Job` never plans. With `New job`, those four operations always plan a new job from the form first. The other operations always work on the loaded job.
 
 ## Job state in the destination
 Colab runtimes lose local files, so Cell 1 also keeps the job state inside the destination folder:
