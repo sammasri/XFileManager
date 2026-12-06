@@ -315,6 +315,58 @@ class DestinationStateTests(unittest.TestCase):
         self.assertEqual(cr["error_files"][0]["error_kind"], "md5_mismatch")
         self.assertIn("[Transfer Report] Checks failed: MD5 mismatch 1", out)
 
+    def test_output_is_report_card_without_raw_json(self):
+        self._source_tree(5)
+        _, out = self._run("Plan and Start", extra={'Verify_Mode = "auto"': 'Verify_Mode = "none"'})
+        for line in out.splitlines():
+            self.assertFalse(line.lstrip().startswith(("{", "}", '"')), line)
+        self.assertIn("[Transfer Report] Job: #1, drive_api, verify none, SourceDir Content -> Dest/", out)
+        self.assertIn("[Transfer Report] Source: SRC", out)
+        self.assertIn("[Transfer Report] Destination: DST", out)
+        self.assertIn("[Transfer Report] Settings: batch size 2, size limit none, auto split on, workers 4, Drive API (Default), sharing off", out)
+        self.assertIn("[Transfer Report] Planned: 5 items, 14.65 KB: 5 files, 0 Docs", out)
+        self.assertIn("[Transfer Report] Item statuses: COPIED_UNVERIFIED 5", out)
+        self.assertIn(f"[Transfer Report] State file: {self.state_path}", out)
+        self.assertIn("[Transfer Report] Report file:", out)
+        self.assertIn("[Transfer Report] Run Batch: #1 | Result: done | Copied: 4.88 KB | Files: 2", out)
+
+        _, out = self._run("Show Unverified")
+        self.assertIn("=== Unverified items (5) ===", out)
+        self.assertIn("Sub/Deep/f2.bin", out)
+
+        FakeDrive.copy_error = '<HttpError 403 reason: userRateLimitExceeded>'
+        os.remove(self.state_path)
+        FakeDrive.add("DST2", None, mime="application/vnd.google-apps.folder", fid="DST2")
+        _, out = self._run("Plan and Start", source="SRC", destination="DST2", batch_size=100, workers=1)
+        self.assertIn("[Transfer Report] Halted at: batch #1: Batch 1 (checksum) blocked: 0/5 VERIFIED", out)
+        self.assertIn("[Transfer Report] Queued for retry: 5", out)
+        self.assertIn("[Transfer Report] Open batch Batch: #1 | Status: FAILED | Items: 5", out)
+
+        os.remove(self.state_path)
+        _, out = self._run("Status", source="", destination="")
+        self.assertIn("No migration job in", out)
+
+    def test_html_report_card_renders(self):
+        import types
+        import IPython
+        import IPython.display as ipd
+        self._source_tree(5)
+        cards = []
+        saved = (IPython.get_ipython, ipd.display, ipd.HTML)
+        IPython.get_ipython = lambda: object()
+        ipd.display = lambda h, **k: cards.append(h.data)
+        ipd.HTML = lambda s: types.SimpleNamespace(data=s)
+        try:
+            self._run("Plan and Start")
+            self._run("Show Unverified")
+        finally:
+            IPython.get_ipython, ipd.display, ipd.HTML = saved
+        report = [c for c in cards if "Final Transfer Report" in c]
+        self.assertEqual(len(report), 1)
+        for label in ("Batches this run (3)", "All batches (3)", "<b>Settings</b>", "<b>Planned</b>", "<b>Item statuses</b>", "<b>State file</b>"):
+            self.assertIn(label, report[0])
+        self.assertTrue(any("Unverified items (0)" in c for c in cards))
+
     def test_adaptive_gate_halves_on_throttle_and_grows_back(self):
         ns, _ = self._run("Status")
         gate = ns["_AdaptiveGate"](8, grow_after=2, cooldown_sec=0.0)
