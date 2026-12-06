@@ -5,7 +5,7 @@ Google Drive, Shared Drive, and `rclone` file management and batch migration too
 ## Structure
 - `xfilemanager.ipynb` — Standalone Google Colab notebook (zero external `.py` dependencies):
   - **Cell 0 (`Setups and Drive`)**: Mounts Drive, optionally uploads `migration_state.json` to resume a job, and defines shared migration helpers (`JsonMigrationState`, `split_items_into_batches`, `apply_job_options_policy`, `build_consistency_report`, verification helpers, and JSON download).
-  - **Cell 1 (`Drive & Shared Drive Migration`)**: Pure Google Drive / Shared Drive (Drive API v3 + local-to-Drive) migration with `Auto_Split`, `Batch_Size_Limit`, `Verify_Mode`, `Override_Job_Settings` / `Update_Job_Settings`, job state kept in the destination, and a transfer report.
+  - **Cell 1 (`Drive & Shared Drive Migration`)**: Pure Google Drive / Shared Drive (Drive API v3 + local-to-Drive) migration with `Auto_Split`, `Batch_Size_Limit`, `Verify_Mode`, `Config_Source` (`0 - Job file` uses the job's saved settings; `1 - Settings below` applies the form settings, re-batches pending items and saves them to the job), job state kept in the destination, and a transfer report.
   - **Cell 8 (`Rcl0ne Batch Migration`)**: Dedicated `rclone` batch migration cell separated from Drive API management, sharing the same `Auto_Split`, `Verify_Mode`, JSON checkpoint download, and resume/override controls.
 - `migration/` — Python CLI and modular migration engine backed by SQLite (`migration_state.db`):
   - `migrate.py` — CLI (`plan`, `run`, `resume`, `audit`, `status`, `export-json`, `import-json`)
@@ -45,6 +45,7 @@ Colab runtimes lose local files, so Cell 1 also keeps the job state inside the d
 - Verification uses the metadata returned by the copy call (size, MD5, name, MIME type, parent), so there is no extra request per file. `Strict_Post_Batch` re-reads the destination listing instead.
 - Quota errors (`storageQuotaExceeded`, `teamDriveFileLimitExceeded`, repeated `userRateLimitExceeded` such as the ~750 GB daily copy limit) stop the batch early; affected files stay `PENDING` and are retried on the next run.
 - Transient network errors and 5xx responses are retried with exponential backoff.
+- Drive services use an explicit 600 s socket timeout and refresh tokens over the `requests` transport. Rate-limit warnings that the pipeline already handles (and counts as throttled requests in the report) and the httplib2 per-request timeout notice are filtered from the log; quota and other errors still show.
 
 ## Transfer report
 Shown after every run (`Final Transfer Report` once the job is complete), written next to the local state as `migration_report.json`, and saved in the destination. It contains:

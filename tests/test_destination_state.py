@@ -214,6 +214,41 @@ class DestinationStateTests(unittest.TestCase):
         self.assertIn("[Transfer Report] Transferred: 14.65 KB / 14.65 KB (100.0%)", out)
         self.assertIn("[Transfer Report] Destination state: saved", out)
 
+    def test_config_source_dropdown_replaces_override_checkboxes(self):
+        self.assertIn('Config_Source = "0 - Job file" #@param ["0 - Job file", "1 - Settings below"]', self.cell1)
+        self.assertNotIn('Override_Job_Settings = False #@param', self.cell1)
+        self.assertNotIn('Update_Job_Settings = False #@param', self.cell1)
+        self._source_tree(5)
+        self._run("Plan")
+        ns, _ = self._run("Run Next Batch", batch_size=10)
+        job = ns["_state"].get_latest_job()
+        self.assertFalse(ns["Override_Job_Settings"])
+        self.assertEqual(job["options"]["batch_size"], 2)
+        self.assertEqual([b["item_count"] for b in ns["_state"].list_batches(job_id=job["id"])], [2, 2, 1])
+        ns, _ = self._run("Run Next Batch", batch_size=10, extra={'Config_Source = "0 - Job file"': 'Config_Source = "1 - Settings below"'})
+        job = ns["_state"].get_latest_job()
+        self.assertTrue(ns["Override_Job_Settings"] and ns["Update_Job_Settings"])
+        self.assertEqual(job["options"]["batch_size"], 10)
+        self.assertEqual([b["item_count"] for b in ns["_state"].list_batches(job_id=job["id"])], [2, 3])
+        self.assertEqual(self._dest_files(), ["Sub/Deep/f2.bin", "Sub/f1.bin", "Sub/f4.bin", "f0.bin", "f3.bin"])
+
+    def test_handled_drive_warnings_are_dropped(self):
+        import logging
+        self._run("Status")
+        logger = logging.getLogger("google_auth_httplib2")
+        with self.assertNoLogs("google_auth_httplib2", level="WARNING"):
+            logger.warning("httplib2 transport does not support per-request timeout. Set the timeout when constructing the httplib2.Http instance.")
+        with self.assertLogs("google_auth_httplib2", level="WARNING"):
+            logger.warning("other warning")
+        api_logger = logging.getLogger("googleapiclient.http")
+        with self.assertNoLogs("googleapiclient.http", level="WARNING"):
+            api_logger.warning('Encountered 403 Forbidden with reason "userRateLimitExceeded"')
+            api_logger.warning('Encountered 429 Too Many Requests with reason "rateLimitExceeded"')
+        with self.assertLogs("googleapiclient.http", level="WARNING"):
+            api_logger.warning('Encountered 403 Forbidden with reason "storageQuotaExceeded"')
+        self._run("Status")
+        self.assertEqual(len(api_logger.filters), 1)
+
     def test_resume_in_fresh_runtime_loads_state_from_destination(self):
         self._source_tree(5)
         ns, _ = self._run("Plan")

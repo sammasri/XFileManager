@@ -1760,31 +1760,29 @@ class _DriveAPIClient:
 '''
         ns["Migration_JSON_Path"] = state_path
 
-        # 1) Override_Job_Settings=True, Update_Job_Settings=False with Batch_Size=250:
-        # Next batch runs 250 items; remaining 350 items stay split at original 100-item size (100, 100, 100, 50); saved options stay 100.
-        c1_override_only = (
+        # 1) Config_Source "0 - Job file" with Batch_Size=250: form settings are ignored,
+        # batch 5 runs at the saved 100-item size and saved options stay 100.
+        c1_job_file = (
             cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"')
             .replace("Batch_Size = 100", "Batch_Size = 250")
-            .replace("Override_Job_Settings = False", "Override_Job_Settings = True")
             .replace("Preserve_Sharing = True", "Preserve_Sharing = False")
             .replace('State_JSON = ""', f'State_JSON = {json.dumps(state_path)}')
             .replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")
         )
-        exec(compile(c1_override_only, "cell1_override.py", "exec"), dict(ns))
+        exec(compile(c1_job_file, "cell1_job_file.py", "exec"), dict(ns))
         st1 = ns["JsonMigrationState"](state_path)
         self.assertEqual(st1.get_job(jid)["options"]["batch_size"], 100)
-        b_after_override = st1.list_batches(jid)
-        self.assertEqual([b["item_count"] for b in b_after_override], [100, 100, 100, 100, 250, 100, 100, 100, 50])
-        self.assertEqual([b["status"] for b in b_after_override[:5]], ["DONE"] * 5)
+        b_after_job_file = st1.list_batches(jid)
+        self.assertEqual([b["item_count"] for b in b_after_job_file], [100] * 10)
+        self.assertEqual([b["status"] for b in b_after_job_file[:6]], ["DONE"] * 5 + ["PLANNED"])
 
-        # 2) Override_Job_Settings=True, Update_Job_Settings=True with Batch_Size=600, Batch_Size_Limit="200gb":
-        # Permanently updates options in JSON AND re-packs all remaining 350 items into a single DONE batch (#6/6)!
+        # 2) Config_Source "1 - Settings below" with Batch_Size=600, Batch_Size_Limit="200gb":
+        # saves the options and re-packs the remaining 500 items into one batch (#6/6).
         c1_update_perm = (
             cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"')
             .replace("Batch_Size = 100", "Batch_Size = 600")
             .replace('Batch_Size_Limit = ""', 'Batch_Size_Limit = "200gb"')
-            .replace("Override_Job_Settings = False", "Override_Job_Settings = True")
-            .replace("Update_Job_Settings = False", "Update_Job_Settings = True")
+            .replace('Config_Source = "0 - Job file"', 'Config_Source = "1 - Settings below"')
             .replace("Preserve_Sharing = True", "Preserve_Sharing = False")
             .replace('State_JSON = ""', f'State_JSON = {json.dumps(state_path)}')
             .replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")
@@ -1794,7 +1792,7 @@ class _DriveAPIClient:
         self.assertEqual(st2.get_job(jid)["options"]["batch_size"], 600)
         self.assertEqual(st2.get_job(jid)["options"]["batch_size_limit"], "200gb")
         b_final = st2.list_batches(jid)
-        self.assertEqual([b["item_count"] for b in b_final], [100, 100, 100, 100, 250, 350])
+        self.assertEqual([b["item_count"] for b in b_final], [100, 100, 100, 100, 100, 500])
         self.assertEqual([b["status"] for b in b_final], ["DONE"] * 6)
         self.assertEqual(st2.get_consistency_report(jid)["status"], "CONSISTENT_COMPLETE")
 
