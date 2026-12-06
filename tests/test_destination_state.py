@@ -1,0 +1,352 @@
+import gzip
+import io
+import json
+import os
+import re
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+NB_PATH = Path(__file__).resolve().parent.parent / "xfilemanager.ipynb"
+
+
+class FakeDrive:
+    """In-memory Drive shared by every client instance a cell creates."""
+
+    store = {}
+    copy_error = None
+    dest_list_calls = []
+    _lock = threading.Lock()
+    _seq = [0]
+
+    @classmethod
+    def reset(cls):
+        cls.store = {}
+        cls.copy_error = None
+        cls.dest_list_calls = []
+        cls._seq = [0]
+
+    @classmethod
+    def add(cls, name, parent, mime="application/octet-stream", size=None, md5=None, data=None, props=None, fid=None):
+        with cls._lock:
+            cls._seq[0] += 1
+            fid = fid or f"id{cls._seq[0]}"
+        cls.store[fid] = {
+            "id": fid, "name": name, "mimeType": mime, "parents": [parent] if parent else [],
+            "size": str(size) if size is not None else None, "md5Checksum": md5, "trashed": False,
+            "data": data, "appProperties": props or {}, "modifiedTime": f"2026-12-06T00:00:{cls._seq[0] % 60:02d}Z",
+        }
+        return fid
+
+    def __init__(self, creds_file=None):
+        self.throttle_cb = None
+        self._fresh = set()
+
+    def _meta(self, f):
+        return {k: v for k, v in f.items() if k != "data" and v is not None}
+
+    def _children(self, fid):
+        return [f for f in self.store.values() if fid in f["parents"] and not f["trashed"]]
+
+    def resolve_target_id(self, value):
+        return value
+
+    def list_folder(self, fid, include_permissions=False):
+        return [self._meta(f) for f in self._children(fid)]
+
+    def list_dest_entries(self, fid):
+        self.dest_list_calls.append(fid)
+        return self.list_folder(fid)
+
+    def get_meta(self, fid):
+        return self._meta(self.store[fid])
+
+    def is_fresh_folder(self, fid):
+        return fid in self._fresh
+
+    def create_folder(self, parent_id, name):
+        fid = self.add(name, parent_id, mime="application/vnd.google-apps.folder")
+        self._fresh.add(fid)
+        return fid
+
+    def ensure_folder(self, parent_id, name):
+        for f in self._children(parent_id):
+            if f["name"] == name and f["mimeType"] == "application/vnd.google-apps.folder":
+                return f["id"]
+        return self.create_folder(parent_id, name)
+
+    def copy_file(self, src_id, dst_parent_id, name):
+        if self.copy_error:
+            raise RuntimeError(self.copy_error)
+        src = self.store[src_id]
+        fid = self.add(name, dst_parent_id, mime=src["mimeType"], size=src["size"], md5=src["md5Checksum"])
+        return self._meta(self.store[fid])
+
+    def find_files(self, q, fields="id,name"):
+        parent = re.search(r"'([^']+)' in parents", q).group(1)
+        name = re.search(r"name = '([^']*)'", q)
+        mime = re.search(r"mimeType = '([^']*)'", q)
+        out = []
+        for f in self._children(parent):
+            if name and f["name"] != name.group(1):
+                continue
+            if mime and f["mimeType"] != mime.group(1):
+                continue
+            out.append(self._meta(f))
+        return out
+
+    def upload_bytes(self, parent_id, name, data, mime_type, file_id=None, app_properties=None):
+        if file_id:
+            self.store[file_id]["data"] = data
+            self.store[file_id]["size"] = str(len(data))
+            return {"id": file_id}
+        fid = self.add(name, parent_id, mime=mime_type, size=len(data), data=data, props=app_properties)
+        return {"id": fid}
+
+    def download_bytes(self, file_id):
+        return self.store[file_id]["data"]
+
+
+class DestinationStateTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        FakeDrive.reset()
+        nb = json.loads(NB_PATH.read_text(encoding="utf-8"))
+        cell0 = "".join(nb["cells"][0]["source"])
+        self.cell1 = "".join(nb["cells"][1]["source"])
+        start = cell0.index("# ---- Shared Migration Constants & Helpers")
+        end = cell0.index("# Assuming these helper functions/regexes exist in your environment")
+        shared = cell0[start:end].split("migration_job_state = None")[0]
+        self.ns = {
+            "os": os, "re": re, "json": json, "hashlib": __import__("hashlib"), "mimetypes": __import__("mimetypes"),
+            "subprocess": __import__("subprocess"), "tempfile": tempfile,
+            "datetime": __import__("datetime").datetime, "timezone": __import__("datetime").timezone,
+            "colab_files": None, "drive": None, "_FakeDriveBase": FakeDrive,
+        }
+        exec(compile(shared, "cell0_shared.py", "exec"), self.ns)
+        self.state_path = os.path.join(self.tmp.name, "migration_state.json")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _source_tree(self, n_files=5):
+        FakeDrive.add("SRC", None, mime="application/vnd.google-apps.folder", fid="SRC")
+        FakeDrive.add("DST", None, mime="application/vnd.google-apps.folder", fid="DST")
+        sub = FakeDrive.add("Sub", "SRC", mime="application/vnd.google-apps.folder")
+        deep = FakeDrive.add("Deep", sub, mime="application/vnd.google-apps.folder")
+        hidden = FakeDrive.add(".xfilemanager", "SRC", mime="application/vnd.google-apps.folder")
+        FakeDrive.add("old_state.json.gz", hidden, size=3, md5="h")
+        parents = ["SRC", sub, deep]
+        for i in range(n_files):
+            FakeDrive.add(f"f{i}.bin", parents[i % 3], size=1000 * (i + 1), md5=f"m{i}")
+
+    def _run(self, operation, source="SRC", destination="DST", batch_size=2, workers=4, extra=None):
+        src = (
+            self.cell1.replace('Operation = "Status"', f'Operation = "{operation}"')
+            .replace('Source = ""', f'Source = {json.dumps(source)}')
+            .replace('Destination = ""', f'Destination = {json.dumps(destination)}')
+            .replace("Batch_Size = 100", f"Batch_Size = {batch_size}")
+            .replace("Copy_Workers = 12", f"Copy_Workers = {workers}")
+            .replace("Preserve_Sharing = True", "Preserve_Sharing = False")
+            .replace('State_JSON = ""', f"State_JSON = {json.dumps(self.state_path)}")
+            .replace("class _DriveAPIClient:", "class _DriveAPIClient(_FakeDriveBase):\n    pass\n\nclass _UnusedDriveAPIClient:")
+        )
+        for old, new in (extra or {}).items():
+            src = src.replace(old, new)
+        ns = dict(self.ns)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            exec(compile(src, f"cell1_{operation}.py", "exec"), ns)
+        return ns, buf.getvalue()
+
+    def _hidden_files(self, dest="DST"):
+        folders = [f for f in FakeDrive.store.values() if f["name"] == ".xfilemanager" and dest in f["parents"]]
+        self.assertEqual(len(folders), 1)
+        return {f["name"]: f for f in FakeDrive.store.values() if folders[0]["id"] in f["parents"]}
+
+    def _dest_files(self):
+        out = []
+
+        def walk(fid, prefix):
+            for f in FakeDrive.store.values():
+                if fid in f["parents"]:
+                    rel = f"{prefix}/{f['name']}" if prefix else f["name"]
+                    if f["mimeType"] == "application/vnd.google-apps.folder":
+                        if f["name"] != ".xfilemanager":
+                            walk(f["id"], rel)
+                    else:
+                        out.append(rel)
+
+        walk("DST", "")
+        return sorted(out)
+
+    def test_plan_and_start_runs_all_batches_and_saves_hidden_state_in_destination(self):
+        self._source_tree(5)
+        ns, out = self._run("Plan and Start")
+        job = ns["_state"].get_latest_job()
+        self.assertEqual([b["status"] for b in ns["_state"].list_batches(job_id=job["id"])], ["DONE", "DONE", "DONE"])
+        self.assertEqual(self._dest_files(), ["Sub/Deep/f2.bin", "Sub/f1.bin", "Sub/f4.bin", "f0.bin", "f3.bin"])
+        self.assertNotIn("old_state.json.gz", " ".join(it["relative_path"] for it in ns["_state"].data["items"]))
+
+        hidden = self._hidden_files()
+        state_name = f"job_state_{job['uid']}.json.gz"
+        report_name = f"transfer_report_{job['uid']}.json"
+        self.assertEqual(set(hidden), {state_name, report_name})
+        self.assertEqual(hidden[state_name]["appProperties"], {"xfm_kind": "state", "xfm_uid": job["uid"]})
+        payload = json.loads(gzip.decompress(hidden[state_name]["data"]))
+        self.assertEqual(payload["schema_version"], 3)
+        self.assertEqual(len(payload["jobs"]), 1)
+        self.assertEqual(len(payload["items_rows"]), 5)
+
+        report = json.loads(hidden[report_name]["data"])
+        cr = report["consistency_report"]
+        self.assertEqual(report["report_type"], "FINAL_JOB_REPORT")
+        self.assertEqual(cr["status"], "CONSISTENT_COMPLETE")
+        self.assertEqual(cr["transferred"]["transferred_size_bytes"], 15000)
+        self.assertEqual(cr["origin"]["copied"]["items"], 5)
+        self.assertEqual(cr["checks"]["passed"]["checksum"]["items"], 5)
+        self.assertEqual(report["run_summary"]["batches"], 3)
+        self.assertEqual(report["run_summary"]["copied_bytes"], 15000)
+        self.assertEqual(job["totals"]["runs"], 3)
+        self.assertIn("=== Final Transfer Report ===", out)
+        self.assertIn("[Transfer Report] Transferred: 14.65 KB / 14.65 KB (100.0%)", out)
+        self.assertIn("[Transfer Report] Destination state: saved", out)
+
+    def test_resume_in_fresh_runtime_loads_state_from_destination(self):
+        self._source_tree(5)
+        ns, _ = self._run("Plan")
+        uid = ns["_state"].get_latest_job()["uid"]
+        self.assertIn(f"job_state_{uid}.json.gz", self._hidden_files())
+        os.remove(self.state_path)
+
+        ns, out = self._run("Status", source="", destination="DST")
+        self.assertIn("[Destination State] Loaded job", out)
+        self.assertEqual(ns["_state"].get_latest_job()["uid"], uid)
+
+        os.remove(self.state_path)
+        ns, out = self._run("Resume Job", source="", destination="DST")
+        job = ns["_state"].get_latest_job()
+        self.assertEqual(job["uid"], uid)
+        self.assertEqual(len(ns["_state"].list_batches(job_id=job["id"])), 3)
+        self.assertTrue(all(b["status"] == "DONE" for b in ns["_state"].list_batches(job_id=job["id"])))
+        self.assertEqual(len(self._dest_files()), 5)
+        self.assertEqual(set(self._hidden_files()), {f"job_state_{uid}.json.gz", f"transfer_report_{uid}.json"})
+
+    def test_newer_local_state_wins_over_older_destination_copy(self):
+        self._source_tree(4)
+        self._run("Plan", batch_size=2)
+        ns, _ = self._run("Run Next Batch", source="", destination="DST", batch_size=2)
+        job = ns["_state"].get_latest_job()
+        self.assertEqual([b["status"] for b in ns["_state"].list_batches(job_id=job["id"])], ["DONE", "PLANNED"])
+
+        st = ns["JsonMigrationState"](self.state_path)
+        older = json.loads(gzip.decompress(st.job_payload_bytes(job["id"])))
+        for row in older["items_rows"]:
+            del row[10:]
+        for b in older["batches"]:
+            b["status"] = "PLANNED"
+        self.assertEqual(st.import_job_payload(older)[0], "local")
+        newer = json.loads(gzip.decompress(st.job_payload_bytes(job["id"])))
+        st2 = ns["JsonMigrationState"](os.path.join(self.tmp.name, "other.json"))
+        other_jid = st2.create_job("X", "Y", "drive_api", "size")
+        origin, adopted = st2.import_job_payload(newer)
+        self.assertEqual(origin, "destination")
+        self.assertNotEqual(adopted["id"], other_jid)
+        self.assertEqual(len(st2.data["jobs"]), 2)
+        self.assertEqual(sum(1 for it in st2.data["items"] if it["status"] == "VERIFIED"), 2)
+
+    def test_rerun_against_filled_destination_matches_existing_files_without_duplicates(self):
+        self._source_tree(5)
+        self._run("Plan and Start")
+        os.remove(self.state_path)
+        ns, _ = self._run("Plan and Start")
+        self.assertEqual(len(self._dest_files()), 5)
+        cr = ns["_state"].get_consistency_report(ns["_state"].get_latest_job()["id"])
+        self.assertEqual(cr["origin"]["existing"]["items"], 5)
+        self.assertEqual(cr["origin"]["copied"]["items"], 0)
+        self.assertEqual(cr["status"], "CONSISTENT_COMPLETE")
+
+    def test_fresh_folders_skip_destination_listing(self):
+        self._source_tree(6)
+        self._run("Plan and Start", batch_size=100)
+        self.assertEqual(FakeDrive.dest_list_calls, ["DST"])
+
+    def test_quota_errors_stop_batch_and_requeue_items(self):
+        self._source_tree(20)
+        FakeDrive.copy_error = '<HttpError 403 "User rate limit exceeded." reason: userRateLimitExceeded>'
+        ns, out = self._run("Plan and Start", batch_size=100, workers=1)
+        job = ns["_state"].get_latest_job()
+        batches = ns["_state"].list_batches(job_id=job["id"])
+        self.assertEqual(batches[0]["status"], "FAILED")
+        self.assertIn("Rate limit / quota reached", batches[0]["error_message"])
+        items = ns["_state"].get_batch_items(batches[0]["id"])
+        self.assertTrue(all(it["status"] == "PENDING" for it in items))
+        self.assertEqual(sum(1 for it in items if it.get("error_message")), 8)
+        cr = ns["_state"].get_consistency_report(job["id"])
+        self.assertEqual(cr["checks"]["retry_pending_items"], 8)
+        self.assertEqual(cr["transferred"]["failed_items"], 0)
+        self.assertIn("[Transfer Report] Stopped: Rate limit / quota reached", out)
+
+        FakeDrive.copy_error = None
+        ns, _ = self._run("Resume Job", source="", destination="DST", batch_size=100)
+        cr = ns["_state"].get_consistency_report(ns["_state"].get_latest_job()["id"])
+        self.assertEqual(cr["status"], "CONSISTENT_COMPLETE")
+        self.assertEqual(len(self._dest_files()), 20)
+
+    def test_failed_checks_are_reported_by_reason(self):
+        self._source_tree(3)
+        orig = FakeDrive.copy_file
+
+        def bad_copy(self, src_id, dst_parent_id, name):
+            meta = orig(self, src_id, dst_parent_id, name)
+            if name == "f1.bin":
+                meta["md5Checksum"] = "corrupt"
+            return meta
+
+        FakeDrive.copy_file = bad_copy
+        try:
+            ns, out = self._run("Plan and Start", batch_size=100)
+        finally:
+            FakeDrive.copy_file = orig
+        cr = ns["_state"].get_consistency_report(ns["_state"].get_latest_job()["id"])
+        self.assertEqual(cr["checks"]["failed_by_reason"], {"md5_mismatch": 1})
+        self.assertEqual(cr["error_files"][0]["error_kind"], "md5_mismatch")
+        self.assertIn("[Transfer Report] Checks failed: MD5 mismatch 1", out)
+
+    def test_adaptive_gate_halves_on_throttle_and_grows_back(self):
+        ns, _ = self._run("Status")
+        gate = ns["_AdaptiveGate"](8, grow_after=2, cooldown_sec=0.0)
+        gate.on_throttle()
+        self.assertEqual(gate.limit, 4)
+        gate.on_throttle()
+        self.assertEqual(gate.limit, 2)
+        for _ in range(4):
+            gate.acquire()
+            gate.release(True)
+        self.assertEqual(gate.limit, 4)
+        self.assertEqual(gate.throttles, 2)
+        self.assertEqual(gate.min_seen, 2)
+
+    def test_dir_map_creates_each_folder_once_parents_first(self):
+        ns, _ = self._run("Status")
+        calls = []
+        lock = threading.Lock()
+
+        class Recorder:
+            def ensure_folder(self, parent, name):
+                with lock:
+                    calls.append((parent, name))
+                return f"{parent}/{name}"
+
+        items = [{"relative_path": p} for p in ("a/b/c/x.bin", "a/b/y.bin", "a/d/z.bin", "e/w.bin", "top.bin")]
+        dm = ns["_ensure_dir_map_for_items"](Recorder(), "ROOT", items, known={"a/b": "KNOWN_AB"}, workers=4)
+        self.assertEqual(dm["a/b/c"], "KNOWN_AB/c")
+        self.assertEqual(dm["a/d"], "ROOT/a/d")
+        self.assertEqual(sorted(calls), sorted([("ROOT", "a"), ("ROOT", "e"), ("KNOWN_AB", "c"), ("ROOT/a", "d")]))
+        self.assertNotIn(("ROOT/a", "b"), calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

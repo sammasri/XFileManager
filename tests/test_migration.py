@@ -183,6 +183,52 @@ class FakeRcloneRunner(RcloneRunner):
         }
 
 
+def _legacy_v2_payload(jobs, batches, items):
+    """Write state exactly like the previous notebook release (compact schema_version=2)."""
+    statuses = ["PENDING", "COPIED", "VERIFIED", "COPIED_UNVERIFIED", "FAILED", "MANUAL_REVIEW", "DEFERRED_API"]
+    vmethods = ["", "checksum", "size", "metadata_only", "skipped"]
+    pstatuses = ["NONE", "PENDING", "APPLIED", "PARTIAL", "FAILED"]
+    dirs, dir_map, mimes, mime_map, perms_tbl, perm_map = [""], {"": 0}, [""], {"": 0}, [], {}
+    rows = []
+    for it in items:
+        rel = it["relative_path"]
+        d_str, _, name = rel.rpartition("/")
+        d_idx = dir_map.setdefault(d_str, len(dirs))
+        if d_idx == len(dirs):
+            dirs.append(d_str)
+        m_str = it.get("mime_type") or ""
+        m_idx = mime_map.setdefault(m_str, len(mimes))
+        if m_idx == len(mimes):
+            mimes.append(m_str)
+        perms = it.get("permissions")
+        p_idx = -1
+        if perms:
+            pkey = json.dumps(perms, sort_keys=True)
+            p_idx = perm_map.setdefault(pkey, len(perms_tbl))
+            if p_idx == len(perms_tbl):
+                perms_tbl.append(perms)
+        st_i = statuses.index(it.get("status", "PENDING"))
+        vm_i = vmethods.index(it.get("verified_method") or "")
+        pst = it.get("permissions_status") or ("PENDING" if p_idx >= 0 else "NONE")
+        pst_i = pstatuses.index(pst)
+        def_pst = 1 if p_idx >= 0 else 0
+        row = [it["id"], it["batch_id"], d_idx, name, m_idx, int(bool(it.get("is_native_doc"))), it.get("source_id") or "", it.get("size"), it.get("source_md5") or "", p_idx]
+        tail = [st_i, vm_i, pst_i, it.get("dest_id") or "", it.get("dest_parent_id") or "", it.get("dest_md5") or "", it.get("permissions_error") or "", it.get("error_message") or ""]
+        if any([st_i != 0, vm_i != 0, pst_i != def_pst] + tail[3:]):
+            while tail and tail[-1] == "":
+                tail.pop()
+            row.extend(tail)
+        rows.append(row)
+    return {
+        "schema_version": 2,
+        "exported_at": "2026-12-03T12:00:00+00:00",
+        "jobs": jobs,
+        "batches": [{k: b[k] for k in ("id", "job_id", "batch_number", "engine", "verify_mode", "status", "total_bytes", "item_count")} for b in batches],
+        "tables": {"dirs": dirs, "mimes": mimes, "perms": perms_tbl, "statuses": statuses, "v_methods": vmethods, "p_statuses": pstatuses},
+        "items_rows": rows,
+    }
+
+
 class MigrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -781,7 +827,9 @@ class MigrationTests(unittest.TestCase):
         json_out = os.path.join(self.tmp.name, "shared_plan.json")
         db.export_to_json(json_out)
         exported = json.loads(Path(json_out).read_text(encoding="utf-8"))
-        self.assertTrue(any(it.get("permissions") for it in exported["items"]))
+        self.assertEqual(exported["schema_version"], 3)
+        self.assertTrue(exported["tables"]["perms"])
+        self.assertTrue(any(r[9] >= 0 for r in exported["items_rows"]))
 
         # Execute batch: copies Docs/Sheets/Slides natively and shares with emails
         exec_res = migrate.execute_batches(
@@ -1112,7 +1160,7 @@ class _DriveAPIClient:
         c1_plan = c1_plan.replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")
         exec(compile(c1_plan, "cell1_plan_dir.py", "exec"), dict(ns))
         saved_drive = json.loads(Path(json_drive).read_text(encoding="utf-8"))
-        self.assertEqual(saved_drive["schema_version"], 2)
+        self.assertEqual(saved_drive["schema_version"], 3)
         self.assertEqual(saved_drive["jobs"][0]["options"]["transfer_method"], "SourceDir -> Dest/")
         hydrated_drive = ns["JsonMigrationState"](json_drive)
         self.assertEqual(hydrated_drive.data["items"][0]["relative_path"], "FolderA/doc.bin")
@@ -1128,14 +1176,14 @@ class _DriveAPIClient:
         )
         exec(compile(c8_plan, "cell8_plan_dir.py", "exec"), dict(ns))
         saved_rc = json.loads(Path(json_rclone).read_text(encoding="utf-8"))
-        self.assertEqual(saved_rc["schema_version"], 2)
+        self.assertEqual(saved_rc["schema_version"], 3)
         self.assertEqual(saved_rc["jobs"][0]["dest_root"], "sdrive:Dest")
         self.assertEqual(saved_rc["jobs"][0]["options"]["transfer_method"], "SourceDir -> Dest/")
         self.assertEqual(saved_rc["batches"][0]["dest_root"], "sdrive:Dest/FolderA")
         hydrated_rc = ns["JsonMigrationState"](json_rclone)
         self.assertEqual(hydrated_rc.data["items"][0]["relative_path"], "Sub/a.bin")
 
-        # Cell 1 "Plan and Start" forces fresh Plan and immediately runs Batch #1 (leaving Batch #2 PLANNED)
+        # Cell 1 "Plan and Start" plans and keeps running batches until the job is done
         self.assertIn('"Plan and Start"', cell1_src)
         json_ps = os.path.join(self.tmp.name, "plan_and_start_state.json")
         ps_stub_cls = '''
@@ -1164,8 +1212,10 @@ class _DriveAPIClient:
         exec(compile(c1_ps, "cell1_plan_and_start.py", "exec"), dict(ns))
         ps_state = json.loads(Path(json_ps).read_text(encoding="utf-8"))
         self.assertEqual(len(ps_state["jobs"]), 1)
-        self.assertEqual([b["status"] for b in ps_state["batches"]], ["DONE", "PLANNED"])
-        self.assertEqual(ps_state["jobs"][0]["consistency_report"]["status"], "IN_PROGRESS")
+        self.assertEqual([b["status"] for b in ps_state["batches"]], ["DONE", "DONE"])
+        self.assertEqual(ps_state["jobs"][0]["consistency_report"]["status"], "CONSISTENT_COMPLETE")
+        self.assertEqual(ps_state["jobs"][0]["totals"]["runs"], 2)
+        self.assertEqual([r["batch_number"] for r in ps_state["jobs"][0]["run_log"]], [1, 2])
 
     def test_cell1_resolves_colab_drive_paths_urls_and_retries(self) -> None:
         nb_path = Path(__file__).resolve().parent.parent / "xfilemanager.ipynb"
@@ -1293,7 +1343,7 @@ class _DriveAPIClient:
         self.assertEqual(client._exec(_FakeReq(_flaky)), {"ok": True})
         self.assertEqual(attempts["n"], 2)
 
-    def test_compact_v2_auto_upgrade_from_v1_batch4_and_split_report(self) -> None:
+    def test_v3_state_upgrades_previous_v2_file_and_rejects_v1(self) -> None:
         nb_path = Path(__file__).resolve().parent.parent / "xfilemanager.ipynb"
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         cell0_src = "".join(nb["cells"][0]["source"])
@@ -1372,6 +1422,16 @@ class _DriveAPIClient:
                 iid += 1
 
         baseline = ns["compute_job_baseline"](v1_items, total_batches=5)
+        legacy_job = {
+            "id": 1,
+            "source_root": "1SrcFolderId",
+            "dest_root": "1DstFolderId",
+            "engine": "drive_api",
+            "verify_mode": "checksum",
+            "is_local_source": 0,
+            "options": {"verify_mode": "checksum", "transfer_method": "SourceDir -> Dest/", "preserve_sharing": False},
+            "baseline": baseline,
+        }
         v1_payload = {
             "schema_version": 1,
             "exported_at": "2026-12-03T12:00:00+00:00",
@@ -1388,9 +1448,19 @@ class _DriveAPIClient:
             "batches": v1_batches,
             "items": v1_items,
         }
+        v1_path = os.path.join(self.tmp.name, "v1_migration_state.json")
+        Path(v1_path).write_text(json.dumps(v1_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            ns["JsonMigrationState"](v1_path)
+
         state_path = os.path.join(self.tmp.name, "batch4_migration_state.json")
-        Path(state_path).write_text(json.dumps(v1_payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        v1_size = os.path.getsize(state_path)
+        Path(state_path).write_text(json.dumps(_legacy_v2_payload([legacy_job], v1_batches, v1_items), ensure_ascii=False), encoding="utf-8")
+        legacy_state = ns["JsonMigrationState"](state_path)
+        self.assertEqual(legacy_state.loaded_schema_version, 2)
+        self.assertEqual(len(legacy_state.data["items"]), 500)
+        self.assertEqual(legacy_state.data["items"][0]["relative_path"], v1_items[0]["relative_path"])
+        self.assertEqual(legacy_state.data["items"][0]["permissions"], perms)
+        self.assertIsNone(legacy_state.data["items"][0]["xfer"])
 
         stub_cls = '''
 class _DriveAPIClient:
@@ -1422,14 +1492,13 @@ class _DriveAPIClient:
         ns["Migration_JSON_Path"] = state_path
         exec(compile(c1_run5, "cell1_batch5.py", "exec"), dict(ns))
 
-        v2_size = os.path.getsize(state_path)
-        # Compact v2 JSON must be dramatically smaller than verbose v1 JSON (>75% smaller)
-        self.assertLess(v2_size, v1_size * 0.25)
-
-        raw_v2 = json.loads(Path(state_path).read_text(encoding="utf-8"))
-        self.assertEqual(raw_v2["schema_version"], 2)
-        self.assertIn("items_rows", raw_v2)
-        self.assertEqual(len(raw_v2["tables"]["perms"]), 1)  # 500 duplicate permission lists deduplicated to 1!
+        raw_v3 = json.loads(Path(state_path).read_text(encoding="utf-8"))
+        self.assertEqual(raw_v3["schema_version"], 3)
+        self.assertIn("items_rows", raw_v3)
+        self.assertEqual(len(raw_v3["tables"]["perms"]), 1)
+        self.assertEqual(raw_v3["tables"]["xfer"], ["", "copied", "existing"])
+        self.assertTrue(raw_v3["jobs"][0]["uid"])
+        self.assertEqual(raw_v3["jobs"][0]["totals"]["copied_items"], 100)
 
         report_path = ns["default_report_path_for_state"](state_path)
         self.assertTrue(os.path.isfile(report_path))
@@ -1437,9 +1506,17 @@ class _DriveAPIClient:
         self.assertEqual(report_json["report_type"], "FINAL_JOB_REPORT")
         self.assertEqual(report_json["consistency_report"]["status"], "CONSISTENT_COMPLETE")
         self.assertEqual(report_json["consistency_report"]["transferred"]["verified_items"], 500)
+        cr = report_json["consistency_report"]
+        self.assertEqual(cr["origin"]["copied"]["items"], 100)
+        self.assertEqual(cr["origin"]["unrecorded"]["items"], 400)
+        self.assertEqual(cr["checks"]["passed"]["checksum"]["items"], 500)
+        self.assertEqual(cr["checks"]["passed"]["checksum"]["bytes"], 500 * 1024)
+        self.assertEqual(cr["checks"]["failed_by_reason"], {})
+        self.assertTrue(cr["checks"]["size_matches_baseline"])
+        self.assertEqual(cr["throughput"]["copied_items"], 100)
+        self.assertEqual(report_json["run_summary"]["copied_bytes"], 100 * 1024)
 
-        # Verify SQLite MigrationStateDB.import_from_json reads compact schema_version=2 seamlessly
-        imp_db = MigrationStateDB(os.path.join(self.tmp.name, "imported_v2.db"))
+        imp_db = MigrationStateDB(os.path.join(self.tmp.name, "imported_v3.db"))
         imp_res = imp_db.import_from_json(state_path, replace=True)
         self.assertEqual(imp_res["items_imported"], 500)
 
@@ -1721,7 +1798,7 @@ class _DriveAPIClient:
         self.assertEqual([b["status"] for b in b_final], ["DONE"] * 6)
         self.assertEqual(st2.get_consistency_report(jid)["status"], "CONSISTENT_COMPLETE")
 
-    def test_live_total_progress_and_post_batch_where_we_are_banner(self) -> None:
+    def test_live_total_progress_and_post_batch_transfer_report(self) -> None:
         import io
         from contextlib import redirect_stdout
 
@@ -1777,8 +1854,7 @@ class _DriveAPIClient:
         self.assertIn("Items: 750/2,000", out_txt)
         self.assertIn("Session: 1.00 MB", out_txt)
 
-        # 2) Build a 3-batch job (Batch 1 DONE, Batch 2 & 3 PLANNED) and run Cell 1 WITHOUT re-running Cell 0
-        # (simulate an older MigProgress without set_overall to verify _attach_overall_to_progress shim too)
+        # 2) Build a 3-batch job (Batch 1 DONE, Batch 2 & 3 PLANNED) and run a single batch with Cell 1
         state_path = os.path.join(self.tmp.name, "live_prog_state.json")
         state = ns["JsonMigrationState"](state_path)
         all_items = [
@@ -1815,23 +1891,16 @@ class _DriveAPIClient:
 
         rendered_boxes = []
 
-        class _LegacyMigProgress:
-            def __init__(self, interval_sec=2.0):
-                self.interval_sec = 0.0
-                self.enabled = True
-                self.started_at = 0.0
-                self._last_emit = 0.0
-                self.emit_count = 0
-                self._handle = None
+        class _HtmlMigProgress(ns["MigProgress"]):
+            def __init__(self, interval_sec=2.0, enabled=True):
+                super().__init__(interval_sec=0.0, enabled=enabled)
                 self._use_html = True
                 self._HTML = lambda s: s
                 self._display = lambda s, display_id=True: _FakeHandle(s, rendered_boxes)
-            def update(self, phase, folders=0, items=0, total_bytes=0, current="", done=None, total=None, extra="", force=False):
-                pass
 
-        ns_legacy = dict(ns)
-        ns_legacy["MigProgress"] = _LegacyMigProgress
-        ns_legacy["Migration_JSON_Path"] = state_path
+        ns_run = dict(ns)
+        ns_run["MigProgress"] = _HtmlMigProgress
+        ns_run["Migration_JSON_Path"] = state_path
 
         stub_cls = '''
 class _DriveAPIClient:
@@ -1850,12 +1919,15 @@ class _DriveAPIClient:
             .replace('State_JSON = ""', f'State_JSON = {json.dumps(state_path)}')
             .replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")
         )
+        ns_old = {k: v for k, v in ns_run.items() if k != "XFM_HELPERS_VERSION"}
+        with self.assertRaises(RuntimeError):
+            exec(compile(c1_run_next, "cell1_outdated_helpers.py", "exec"), ns_old)
+
         run_buf = io.StringIO()
         with redirect_stdout(run_buf):
-            exec(compile(c1_run_next, "cell1_live_prog.py", "exec"), ns_legacy)
+            exec(compile(c1_run_next, "cell1_live_prog.py", "exec"), ns_run)
 
         run_out = run_buf.getvalue()
-        # Legacy Cell 0 MigProgress was upgraded in-place to render dual HTML bars (Batch #2/3 + Total Job)
         self.assertTrue(len(rendered_boxes) >= 2)
         final_html = rendered_boxes[-1]
         self.assertIn("Batch #2/3:", final_html)
@@ -1864,11 +1936,13 @@ class _DriveAPIClient:
         self.assertIn("Remaining: <b>1.95 KB</b>", final_html)
         self.assertIn("Items: <b>4 / 6</b>", final_html)
         self.assertIn("Session: <b>1.95 KB</b>", final_html)
-        # Session bytes tracked across runs in globals
-        self.assertEqual(ns_legacy["_MIG_SESSION_BYTES"], 2000)
-        # Post-batch Where We Are banner printed (or rendered) with batches done, remaining, session, and next batch
-        self.assertIn("[Where We Are] Batches: 2/3 DONE (1 left)", run_out)
-        self.assertIn("Next: Batch #3/3 (2 items, 1.95 KB)", run_out)
+        self.assertEqual(ns_run["_MIG_SESSION_BYTES"], 2000)
+        self.assertIn("[Transfer Report] Batches: 2 / 3 done (1 remaining)", run_out)
+        self.assertIn("[Transfer Report] Next batch: #3 / 3 (2 items, 1.95 KB)", run_out)
+        self.assertIn("[Transfer Report] This run: 1.95 KB in 2 files", run_out)
+        self.assertIn("[Transfer Report] Checks passed: MD5 4 (3.91 KB)", run_out)
+        self.assertIn("[Transfer Report] Checks failed: 0", run_out)
+        self.assertIn("[Transfer Report] Copied this session: 1.95 KB", run_out)
 
 
 if __name__ == "__main__":

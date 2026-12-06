@@ -446,6 +446,76 @@ def split_items_into_batches(
     return batches
 
 
+COMPACT_STATE_SCHEMA = 3
+_COMPACT_STATUSES = ["PENDING", "COPIED", "VERIFIED", "COPIED_UNVERIFIED", "FAILED", "MANUAL_REVIEW", "DEFERRED_API"]
+_COMPACT_VMETHODS = ["", "checksum", "size", "metadata_only", "skipped"]
+_COMPACT_PSTATUSES = ["NONE", "PENDING", "APPLIED", "PARTIAL", "FAILED"]
+_COMPACT_XFER = ["", "copied", "existing"]
+
+
+def pack_compact_state(
+    jobs: list[dict[str, Any]], batches: list[dict[str, Any]], items: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Pack jobs, batches and items into the compact JSON layout read by the Colab notebook."""
+    tables: dict[str, list[Any]] = {
+        "dirs": [""], "mimes": [""], "perms": [],
+        "statuses": list(_COMPACT_STATUSES), "v_methods": list(_COMPACT_VMETHODS),
+        "p_statuses": list(_COMPACT_PSTATUSES), "xfer": list(_COMPACT_XFER),
+    }
+    index: dict[str, dict[str, int]] = {k: {v: i for i, v in enumerate(vals)} for k, vals in tables.items() if k != "perms"}
+    perm_index: dict[str, int] = {}
+
+    def _idx(table: str, value: str) -> int:
+        pos = index[table].get(value)
+        if pos is None:
+            pos = len(tables[table])
+            index[table][value] = pos
+            tables[table].append(value)
+        return pos
+
+    rows = []
+    for it in items:
+        rel = (it.get("relative_path") or "").replace("\\", "/")
+        d_str, _, name = rel.rpartition("/")
+        name = name or it.get("name") or rel
+        perms = it.get("permissions") or []
+        if perms:
+            pkey = json.dumps(perms, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
+            p_idx = perm_index.get(pkey)
+            if p_idx is None:
+                p_idx = len(tables["perms"])
+                perm_index[pkey] = p_idx
+                tables["perms"].append(perms)
+        else:
+            p_idx = -1
+        def_pst = 1 if p_idx >= 0 else 0
+        pst = it.get("permissions_status") or ("PENDING" if p_idx >= 0 else "NONE")
+        row = [
+            it["id"], it["batch_id"], _idx("dirs", d_str), name, _idx("mimes", it.get("mime_type") or ""),
+            int(bool(it.get("is_native_doc"))), it.get("source_id") or "",
+            it.get("size"), it.get("source_md5") or "", p_idx,
+        ]
+        tail = [
+            _idx("statuses", it.get("status") or "PENDING"), _idx("v_methods", it.get("verified_method") or ""),
+            _idx("p_statuses", pst), it.get("dest_id") or "", it.get("dest_parent_id") or "",
+            it.get("dest_md5") or "", it.get("permissions_error") or "", it.get("error_message") or "",
+            _idx("xfer", it.get("xfer") or ""),
+        ]
+        defaults = [0, 0, def_pst, "", "", "", "", "", 0]
+        while tail and tail[-1] == defaults[len(tail) - 1]:
+            tail.pop()
+        rows.append(row + tail)
+
+    return {
+        "schema_version": COMPACT_STATE_SCHEMA,
+        "exported_at": utc_now(),
+        "jobs": jobs,
+        "batches": batches,
+        "tables": tables,
+        "items_rows": rows,
+    }
+
+
 class MigrationStateDB:
     """Thread-safe / WAL-enabled SQLite wrapper for migration jobs, batches, and items."""
 
@@ -946,7 +1016,7 @@ class MigrationStateDB:
     def export_to_json(
         self, json_path: str = "migration_state.json", job_id: Optional[int] = None
     ) -> dict[str, Any]:
-        """Export jobs, batches, and items from SQLite to a Colab-compatible JSON file."""
+        """Export jobs, batches, and items from SQLite to the notebook's compact JSON state file."""
         with self.connect() as conn:
             if job_id is not None:
                 jobs = [
@@ -1005,18 +1075,12 @@ class MigrationStateDB:
             j["baseline"] = (j.get("options") or {}).get("baseline") or compute_job_baseline(ji, len(jb))
             j["consistency_report"] = build_consistency_report(j, jb, ji)
 
-        payload = {
-            "schema_version": 1,
-            "exported_at": utc_now(),
-            "jobs": jobs,
-            "batches": batches,
-            "items": items,
-        }
+        payload = pack_compact_state(jobs, batches, items)
         parent = os.path.dirname(os.path.abspath(json_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
         with open(json_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, ensure_ascii=False)
+            json.dump(payload, f, separators=(",", ":"), ensure_ascii=False)
         return {
             "json_path": json_path,
             "jobs": len(jobs),
