@@ -17,6 +17,7 @@ class FakeDrive:
 
     store = {}
     copy_error = None
+    copy_hook = None
     dest_list_calls = []
     _lock = threading.Lock()
     _seq = [0]
@@ -25,6 +26,7 @@ class FakeDrive:
     def reset(cls):
         cls.store = {}
         cls.copy_error = None
+        cls.copy_hook = None
         cls.dest_list_calls = []
         cls._seq = [0]
 
@@ -78,6 +80,8 @@ class FakeDrive:
         return self.create_folder(parent_id, name)
 
     def copy_file(self, src_id, dst_parent_id, name):
+        if FakeDrive.copy_hook:
+            FakeDrive.copy_hook(name)
         if self.copy_error:
             raise RuntimeError(self.copy_error)
         src = self.store[src_id]
@@ -142,13 +146,14 @@ class DestinationStateTests(unittest.TestCase):
         for i in range(n_files):
             FakeDrive.add(f"f{i}.bin", parents[i % 3], size=1000 * (i + 1), md5=f"m{i}")
 
-    def _run(self, operation, source="SRC", destination="DST", batch_size=2, workers=4, extra=None):
+    def _run(self, operation, source="SRC", destination="DST", batch_size=2, workers=4, extra=None, max_batches=0):
         src = (
             self.cell1.replace('Operation = "Status"', f'Operation = "{operation}"')
             .replace('Source = ""', f'Source = {json.dumps(source)}')
             .replace('Destination = ""', f'Destination = {json.dumps(destination)}')
             .replace("Batch_Size = 100", f"Batch_Size = {batch_size}")
             .replace("Copy_Workers = 12", f"Copy_Workers = {workers}")
+            .replace("Max_Batches = 0", f"Max_Batches = {max_batches}")
             .replace("Preserve_Sharing = True", "Preserve_Sharing = False")
             .replace('State_JSON = ""', f"State_JSON = {json.dumps(self.state_path)}")
             .replace("class _DriveAPIClient:", "class _DriveAPIClient(_FakeDriveBase):\n    pass\n\nclass _UnusedDriveAPIClient:")
@@ -232,14 +237,14 @@ class DestinationStateTests(unittest.TestCase):
     def test_config_source_job_file_keeps_saved_settings_and_settings_below_saves_them(self):
         self._source_tree(5)
         self._run("Plan")
-        ns, out = self._run("Run Next Batch", batch_size=10, workers=3)
+        ns, out = self._run("Resume Job", batch_size=10, workers=3, max_batches=1)
         job = ns["_state"].get_latest_job()
         self.assertFalse(ns["_use_form_settings"])
         self.assertEqual(job["options"]["batch_size"], 2)
         self.assertEqual([b["item_count"] for b in ns["_state"].list_batches(job_id=job["id"])], [2, 2, 1])
         self.assertIn(f"[Settings] Job file settings used for job {job['id']}; form values not applied: batch_size 10 (job 2); copy_workers 3 (job 4)", out)
         self.assertIn("Workers: 4", out)
-        ns, out = self._run("Run Next Batch", batch_size=10, extra={'Config_Source = "Job file"': 'Config_Source = "Settings below"'})
+        ns, out = self._run("Resume Job", batch_size=10, max_batches=1, extra={'Config_Source = "Job file"': 'Config_Source = "Settings below"'})
         job = ns["_state"].get_latest_job()
         self.assertTrue(ns["_use_form_settings"])
         self.assertIn(f"[Settings] Settings below saved to job {job['id']}: batch_size 2 -> 10", out)
@@ -249,7 +254,7 @@ class DestinationStateTests(unittest.TestCase):
 
     def test_loaded_job_is_continued_and_new_job_plans_again(self):
         self._source_tree(5)
-        self._run("Run Next Batch")
+        self._run("Plan and Start", max_batches=1)
         ns, out = self._run("Plan and Start", extra={'Transfer_Method = "SourceDir Content -> Dest/"': 'Transfer_Method = "SourceDir -> Dest/"'})
         self.assertEqual(len(ns["_state"].data["jobs"]), 1)
         self.assertNotIn("Planned Job_ID", out)
@@ -261,6 +266,104 @@ class DestinationStateTests(unittest.TestCase):
         ns, out = self._run("Plan", extra={'Job_Source = "Loaded job"': 'Job_Source = "New job"'})
         self.assertEqual(len(ns["_state"].data["jobs"]), 2)
         self.assertIn("Planned Job_ID: 2", out)
+
+    def _html_progress(self):
+        boxes = []
+
+        class _Handle:
+            def __init__(self, html):
+                boxes.append(html)
+
+            def update(self, html):
+                boxes.append(html)
+
+        class _HtmlProgress(self.ns["MigProgress"]):
+            def __init__(self, interval_sec=2.0, enabled=True):
+                super().__init__(interval_sec=0.0, enabled=enabled)
+                self._use_html = True
+                self._HTML = lambda html: html
+                self._display = lambda html, display_id=True: _Handle(html)
+
+        return _HtmlProgress, boxes
+
+    def test_halted_batch_card_turns_orange_with_reason(self):
+        prog_cls, boxes = self._html_progress()
+        self.ns["MigProgress"] = prog_cls
+        self._source_tree(5)
+        FakeDrive.copy_error = '<HttpError 403 reason: userRateLimitExceeded>'
+        _, out = self._run("Plan and Start", batch_size=100, workers=1)
+        batch_boxes = [b for b in boxes if "Drive Batch 1" in b]
+        running, final = batch_boxes[0], batch_boxes[-1]
+        self.assertIn("border-left:4px solid #2563eb", running)
+        self.assertIn("Not updating", running)
+        self.assertIn("setTimeout(", running)
+        self.assertIn("border-left:4px solid #d97706", final)
+        self.assertIn("⚠️", final)
+        self.assertIn("Halted at batch #1: items not done: 5 to retry (Rate limit / quota)", final)
+        self.assertNotIn("setTimeout(", final)
+        self.assertIn("[Transfer Report] Run ended: Halted at batch #1: items not done: 5 to retry (Rate limit / quota)", out)
+
+    def test_completed_batch_card_has_no_stale_timer(self):
+        prog_cls, boxes = self._html_progress()
+        self.ns["MigProgress"] = prog_cls
+        self._source_tree(2)
+        self._run("Plan and Start", batch_size=100, workers=1)
+        final = [b for b in boxes if "Drive Batch 1" in b][-1]
+        self.assertIn("✅", final)
+        self.assertNotIn("setTimeout(", final)
+
+    def test_run_ended_reason_for_batch_limit_and_all_done(self):
+        self._source_tree(5)
+        self._run("Plan")
+        _, out = self._run("Resume Job", max_batches=1)
+        self.assertIn("[Transfer Report] Run ended: Stopped after 1 batch (Max_Batches = 1)", out)
+        self.assertIn("Mode: up to 1 batches", out)
+        _, out = self._run("Resume Job")
+        self.assertIn("[Transfer Report] Run ended: All batches done (2 this run)", out)
+        self.assertIn("Mode: all remaining batches", out)
+        _, out = self._run("Resume Job")
+        self.assertIn("[Transfer Report] Run ended: No batches left to run", out)
+
+    def test_run_next_batch_from_old_forms_runs_all_remaining(self):
+        self._source_tree(5)
+        self._run("Plan")
+        ns, out = self._run("Run Next Batch")
+        self.assertEqual(ns["Operation"], "Resume Job")
+        self.assertEqual([b["status"] for b in ns["_state"].list_batches(job_id=1)], ["DONE", "DONE", "DONE"])
+
+    def test_stop_in_colab_saves_state_and_reports_reason(self):
+        prog_cls, boxes = self._html_progress()
+        self.ns["MigProgress"] = prog_cls
+        self._source_tree(5)
+        self._run("Plan")
+        calls = []
+
+        def _hook(name):
+            calls.append(name)
+            if len(calls) == 3:
+                raise KeyboardInterrupt()
+
+        FakeDrive.copy_hook = _hook
+        ns, out = self._run("Resume Job", workers=1, extra={'Config_Source = "Job file"': 'Config_Source = "Settings below"'})
+        self.assertIn("[Run] Stopped by user during batch #2", out)
+        self.assertIn("[Transfer Report] Run ended: Stopped by user during batch #2", out)
+        final = [b for b in boxes if "Drive Batch 2" in b][-1]
+        self.assertIn("border-left:4px solid #d97706", final)
+        self.assertIn("Stopped by user during batch #2", final)
+        FakeDrive.copy_hook = None
+        os.remove(self.state_path)
+        ns, out = self._run("Resume Job", source="", destination="DST")
+        self.assertEqual(ns["_state"].get_consistency_report(1)["status"], "CONSISTENT_COMPLETE")
+        self.assertEqual(len(self._dest_files()), 5)
+
+    def test_parallel_runner_refreshes_progress_while_idle(self):
+        import time
+        idle = []
+        ns, _ = self._run("Status")
+        results = []
+        ns["_run_parallel"]([0.25, 0.05], lambda d: time.sleep(d) or d, 2, lambda p, r, e: results.append(r), on_idle=lambda: idle.append(1), idle_sec=0.05)
+        self.assertEqual(sorted(results), [0.05, 0.25])
+        self.assertTrue(idle)
 
     def test_handled_drive_warnings_are_dropped(self):
         import logging
@@ -302,7 +405,7 @@ class DestinationStateTests(unittest.TestCase):
     def test_newer_local_state_wins_over_older_destination_copy(self):
         self._source_tree(4)
         self._run("Plan", batch_size=2)
-        ns, _ = self._run("Run Next Batch", source="", destination="DST", batch_size=2)
+        ns, _ = self._run("Resume Job", source="", destination="DST", batch_size=2, max_batches=1)
         job = ns["_state"].get_latest_job()
         self.assertEqual([b["status"] for b in ns["_state"].list_batches(job_id=job["id"])], ["DONE", "PLANNED"])
 
@@ -352,7 +455,8 @@ class DestinationStateTests(unittest.TestCase):
         cr = ns["_state"].get_consistency_report(job["id"])
         self.assertEqual(cr["checks"]["retry_pending_items"], 8)
         self.assertEqual(cr["transferred"]["failed_items"], 0)
-        self.assertIn("[Transfer Report] Stopped: Rate limit / quota reached", out)
+        self.assertIn("[Transfer Report] Run ended: Halted at batch #1: Rate limit / quota reached", out)
+        self.assertIn("; 12 not started, 8 to retry (Rate limit / quota)", out)
 
         FakeDrive.copy_error = None
         ns, _ = self._run("Resume Job", source="", destination="DST", batch_size=100)
@@ -403,7 +507,7 @@ class DestinationStateTests(unittest.TestCase):
         os.remove(self.state_path)
         FakeDrive.add("DST2", None, mime="application/vnd.google-apps.folder", fid="DST2")
         _, out = self._run("Plan and Start", source="SRC", destination="DST2", batch_size=100, workers=1)
-        self.assertIn("[Transfer Report] Halted at: batch #1: Batch 1 (checksum) blocked: 0/5 VERIFIED", out)
+        self.assertIn("[Transfer Report] Run ended: Halted at batch #1: items not done: 5 to retry (Rate limit / quota)", out)
         self.assertIn("[Transfer Report] Queued for retry: 5", out)
         self.assertIn("[Transfer Report] Open batch Batch: #1 | Status: FAILED | Items: 5", out)
 

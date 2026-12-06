@@ -1069,7 +1069,7 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(found["id"], jid)
 
         # Executing Cell 1 in Run Next Batch with Source & Destination still filled must NOT re-plan a 2nd job
-        cell1_mod = cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"').replace('Source = ""', 'Source = "src_id"').replace('Destination = ""', 'Destination = "dst_id"')
+        cell1_mod = cell1_src.replace('Operation = "Status"', 'Operation = "Resume Job"').replace("Max_Batches = 0", "Max_Batches = 1").replace('Source = ""', 'Source = "src_id"').replace('Destination = ""', 'Destination = "dst_id"')
         # Stub _DriveAPIClient in cell1_mod so it runs cleanly without googleapiclient installed locally
         stub_cls = '''
 class _DriveAPIClient:
@@ -1482,7 +1482,7 @@ class _DriveAPIClient:
         }
 '''
         c1_run5 = (
-            cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"')
+            cell1_src.replace('Operation = "Status"', 'Operation = "Resume Job"').replace("Max_Batches = 0", "Max_Batches = 1")
             .replace('Source = ""', 'Source = "/content/drive/MyDrive/ملفات غراس الخير"')
             .replace('Destination = ""', 'Destination = "/content/drive/Shareddrives/Team/Migration"')
             .replace("Preserve_Sharing = True", "Preserve_Sharing = False")
@@ -1663,7 +1663,7 @@ class _DriveAPIClient:
 
         # Step 1: Run Batch 1 in rsync hybrid mode -> copies one.bin via rsync, defers Sheet1, makes ZERO Google API calls!
         c1_b1 = (
-            cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"')
+            cell1_src.replace('Operation = "Status"', 'Operation = "Resume Job"').replace("Max_Batches = 0", "Max_Batches = 1")
             .replace('Copy_Method = "Drive API (Default)"', 'Copy_Method = "rsync + Drive API (Docs & Sharing at End)"')
             .replace('State_JSON = ""', f'State_JSON = {json.dumps(state_path)}')
             .replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")
@@ -1763,7 +1763,7 @@ class _DriveAPIClient:
         # 1) Config_Source "0 - Job file" with Batch_Size=250: form settings are ignored,
         # batch 5 runs at the saved 100-item size and saved options stay 100.
         c1_job_file = (
-            cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"')
+            cell1_src.replace('Operation = "Status"', 'Operation = "Resume Job"').replace("Max_Batches = 0", "Max_Batches = 1")
             .replace("Batch_Size = 100", "Batch_Size = 250")
             .replace("Preserve_Sharing = True", "Preserve_Sharing = False")
             .replace('State_JSON = ""', f'State_JSON = {json.dumps(state_path)}')
@@ -1779,7 +1779,7 @@ class _DriveAPIClient:
         # 2) Config_Source "1 - Settings below" with Batch_Size=600, Batch_Size_Limit="200gb":
         # saves the options and re-packs the remaining 500 items into one batch (#6/6).
         c1_update_perm = (
-            cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"')
+            cell1_src.replace('Operation = "Status"', 'Operation = "Resume Job"').replace("Max_Batches = 0", "Max_Batches = 1")
             .replace("Batch_Size = 100", "Batch_Size = 600")
             .replace('Batch_Size_Limit = ""', 'Batch_Size_Limit = "200gb"')
             .replace('Config_Source = "Job file"', 'Config_Source = "Settings below"')
@@ -1912,7 +1912,7 @@ class _DriveAPIClient:
         return {"id": f"d_{src_id}", "name": name, "mimeType": "application/octet-stream", "size": "1000", "md5Checksum": "m1", "parents": [dst_parent_id], "trashed": False}
 '''
         c1_run_next = (
-            cell1_src.replace('Operation = "Status"', 'Operation = "Run Next Batch"')
+            cell1_src.replace('Operation = "Status"', 'Operation = "Resume Job"').replace("Max_Batches = 0", "Max_Batches = 1")
             .replace("Preserve_Sharing = True", "Preserve_Sharing = False")
             .replace('State_JSON = ""', f'State_JSON = {json.dumps(state_path)}')
             .replace("class _DriveAPIClient:", stub_cls + "\nclass _UnusedDriveAPIClient:")

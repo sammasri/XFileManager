@@ -20,8 +20,7 @@ Google Drive, Shared Drive, and `rclone` file management and batch migration too
 | --- | --- |
 | `Plan` | Crawls the source, splits it into batches and saves the job (locally and in the destination). |
 | `Plan and Start` | Plans (or continues the loaded job), then runs every batch in turn until the job is done or a batch halts. |
-| `Resume Job` | Continues an existing job through all remaining batches. `Run All Batches` and `Resume Next Batch` from older forms map here. |
-| `Run Next Batch` | Runs exactly one batch. |
+| `Resume Job` | Continues an existing job from its next batch through all remaining batches. `Run Next Batch`, `Run All Batches` and `Resume Next Batch` from older forms map here. Set the code-only `Max_Batches` (0 = all) to stop after a number of batches. |
 | `Sync Docs & Sharing`, `Audit`, `Consistency Report`, `Status`, `Show Unverified`, `Download State JSON` | As before; `Status`, `Audit` and `Consistency Report` load the job from the destination when the runtime has no local state. |
 
 ## Cell 1 form
@@ -33,7 +32,7 @@ Google Drive, Shared Drive, and `rclone` file management and batch migration too
 | Settings | `Copy_Method`, `Verify_Mode`, `Auto_Split`, `Batch_Size`, `Batch_Size_Limit`, `Copy_Workers`, `Preserve_Sharing`, `Notify_Shared_Users`, `Strict_Post_Batch` | Used only with `Settings below`. A new job always uses them. `Verify_Mode = auto` keeps the job's mode. |
 | Run options | `Use_Folder_List_Audit`, `Dry_Run`, `Credentials_File` | Apply to the current run. |
 
-With `Loaded job`, `Plan`, `Plan and Start` and `Run Next Batch` continue the job saved for the Destination and plan one only when none exists (`Plan` then just reports the existing job); `Resume Job` never plans. With `New job`, those four operations always plan a new job from the form first. The other operations always work on the loaded job.
+With `Loaded job`, `Plan` and `Plan and Start` continue the job saved for the Destination and plan one only when none exists (`Plan` then just reports the existing job); `Resume Job` never plans. With `New job`, those three operations always plan a new job from the form first. The other operations always work on the loaded job.
 
 ## Job state in the destination
 Colab runtimes lose local files, so Cell 1 also keeps the job state inside the destination folder:
@@ -45,7 +44,7 @@ Colab runtimes lose local files, so Cell 1 also keeps the job state inside the d
 ```
 
 - Saved after planning, after every batch (automatically spaced out when a save would cost more than ~10% of the run time on very large jobs), every 10 minutes inside long batches, when a batch halts, when the cell is interrupted, and at the end of the run.
-- `Resume Job` and `Run Next Batch` always check the hidden state in the destination; `Status`, `Audit`, `Consistency Report` and `Sync Docs & Sharing` load it when the runtime has no local job. If both a local and a destination copy exist, the one with more completed items (then more done batches, then the later save) wins; a full tie keeps the local copy.
+- `Resume Job` and `Plan and Start` always check the hidden state in the destination; `Status`, `Audit`, `Consistency Report` and `Sync Docs & Sharing` load it when the runtime has no local job. If both a local and a destination copy exist, the one with more completed items (then more done batches, then the later save) wins; a full tie keeps the local copy.
 - To resume in a fresh runtime, run Cell 0, then Cell 1 with `Resume Job` and the same `Destination` (Source is optional).
 - The folder name starts with a dot, so it is hidden from mounted-drive listings (`/content/drive/...`) and Drive for desktop; the Drive web UI still lists it. Crawls skip any `.xfilemanager` folder, so a destination can later be used as a source.
 
@@ -58,10 +57,17 @@ Colab runtimes lose local files, so Cell 1 also keeps the job state inside the d
 - Transient network errors and 5xx responses are retried with exponential backoff.
 - Drive services use an explicit 600 s socket timeout and refresh tokens over the `requests` transport. Rate-limit warnings that the pipeline already handles (and counts as throttled requests in the report) and the httplib2 per-request timeout notice are filtered from the log; quota and other errors still show.
 
+## Progress card
+- Blue with ⏳ while a batch runs, refreshed at least every 15 s; ✅ when the batch completes.
+- Orange with ⚠️ when the run stops before the job is done (halted batch, quota, `Max_Batches`, Stop button), red with ❌ on an error; the last line gives the reason.
+- A running card that receives no update for 90 s turns grey with ⏸ and `Not updating`. Colab can lose a card's display link (for example after the browser reconnects); the next update then appears as a new card below it.
+- Stopping the cell saves the job (locally and in the destination) and still shows the transfer report.
+
 ## Transfer report
 Shown after every run (`Final Transfer Report` once the job is complete), written next to the local state as `migration_report.json`, and saved in the destination. It contains:
 - Transferred size and items against the planned baseline, remaining size, batch progress.
-- This run: bytes and files copied, elapsed time, MB/s, files/s, throttled requests, stop reason.
+- Run ended: why the run stopped (all batches done, halted at a batch with its reason and the items not done, stopped by the user, `Max_Batches` reached, nothing left to run).
+- This run: bytes and files copied, elapsed time, MB/s, files/s, throttled requests.
 - Job throughput across all runs (`throughput`) and a per-batch `run_log` stored in the job.
 - Origin of completed files: copied by the job, already at the destination, or not recorded (completed under schema 2).
 - Checks passed by method (MD5, size, metadata for native Google files, not verified) with sizes; failed checks grouped by reason (MD5 mismatch, size mismatch, metadata mismatch, missing at destination, rate limit / quota, not found, permission denied, copy error); items queued for retry; baseline size and item match.
