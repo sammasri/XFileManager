@@ -54,8 +54,9 @@ With `Loaded job`, `Plan` and `Plan and Start` continue the job saved for the De
 | `Report_From` | `Loaded job` (the job in this runtime, or the local state file), `Destination folder` (the latest `transfer_report_<uid>.json` in the destination's `.xfilemanager`), `Report file` (a report JSON or a job state file; blank = the report next to the local state, `migration_report.json`) |
 | `Destination_Folder` | For `Destination folder`: a mounted path (`/content/drive/...`), or a folder URL or ID once Cell 1 has run in the runtime |
 | `Report_JSON` | For `Report file` |
-| `Language` | `English` (left to right) or `Arabic` (right to left, Modern Standard Arabic) |
-| `Output_PDF` | Blank = `transfer_report_job<id>_<en/ar>.pdf` next to the local state |
+| `Language` | `Arabic` (default, right to left, Modern Standard Arabic) or `English` (left to right) |
+
+- The PDF is saved next to the local state as `transfer_report_<job uid>_<job start, YYYY-MM-DD_HHMM UTC>_<ar/en>.pdf`, the name of the job's JSON report plus the job's start and the language. Reports saved before this change get the start from the job state saved next to them; without it the date is left out.
 
 - Works for unfinished jobs too: the report shows the state saved in the JSON (`Progress report`) or `Final report` once the job is complete.
 - Contents: summary card with the data consistency score and status, job figures, how the score is calculated with its breakdown (MD5 / size / metadata checks, copied without a check, not copied yet, failed), checks and failures by reason, runs and speed, and the list of files with issues (failed, manual review, sharing failed) with size, status, reason, error and batch.

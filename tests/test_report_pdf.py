@@ -65,6 +65,7 @@ class ReportPdfTests(unittest.TestCase):
                 f.write(b"%PDF-fake")
             return out_path
 
+        ns["_xfm_build_pdf_real"] = ns["_xfm_build_pdf"]
         ns["_xfm_build_pdf"] = fake_build
         return ns, builds
 
@@ -77,7 +78,8 @@ class ReportPdfTests(unittest.TestCase):
     def test_form_and_cell_position(self):
         src = _pdf_cell_defs()
         self.assertIn('Report_From = "Loaded job" #@param ["Loaded job", "Destination folder", "Report file"]', src)
-        self.assertIn('Language = "English" #@param ["English", "Arabic"]', src)
+        self.assertIn('Language = "Arabic" #@param ["Arabic", "English"]', src)
+        self.assertNotIn("Output_PDF", src)
 
     def test_loaded_job_builds_from_current_state(self):
         self._source_tree(3)
@@ -97,8 +99,10 @@ class ReportPdfTests(unittest.TestCase):
         ns = dict(self.ns)
         ns["Migration_JSON_Path"] = self.state_path
         ns, builds = self._pdf(ns)
-        self._call(ns, "Loaded job", "English")
-        self.assertEqual(builds[0]["out"], os.path.join(self.tmp.name, "transfer_report_job1_en.pdf"))
+        self._call(ns, "Loaded job", "Arabic")
+        job = builds[0]["payload"]
+        started = job["job_created_at"][:16].replace("T", "_").replace(":", "")
+        self.assertEqual(builds[0]["out"], os.path.join(self.tmp.name, f"transfer_report_{job['job_uid']}_{started}_ar.pdf"))
 
     def test_report_file_default_local_path_and_state_file(self):
         self._source_tree(2)
@@ -127,9 +131,11 @@ class ReportPdfTests(unittest.TestCase):
             os.remove(os.path.join(self.tmp.name, f))
         ns, _ = self._run("Show Unverified", source="", destination="")
         ns, builds = self._pdf(ns)
-        _, log = self._call(ns, "Destination folder", "English", destination="DST", output_pdf=os.path.join(self.tmp.name, "d.pdf"))
+        _, log = self._call(ns, "Destination folder", "English", destination="DST")
         self.assertIn(f"transfer_report_{uid}.json", log)
         self.assertEqual(builds[0]["payload"]["consistency_report"]["status"], "CONSISTENT_COMPLETE")
+        self.assertEqual(os.path.basename(builds[0]["out"])[:len(f"transfer_report_{uid}_")], f"transfer_report_{uid}_")
+        self.assertTrue(builds[0]["out"].endswith("_en.pdf"))
 
     def test_destination_mounted_path_needs_no_drive_client(self):
         hidden = os.path.join(self.tmp.name, "Dest", ".xfilemanager")
@@ -140,6 +146,43 @@ class ReportPdfTests(unittest.TestCase):
         self._call(ns, "Destination folder", "English", destination=os.path.join(self.tmp.name, "Dest"),
                    output_pdf=os.path.join(self.tmp.name, "m.pdf"))
         self.assertEqual(builds[0]["payload"]["job_id"], 7)
+
+    def test_old_report_without_start_time_takes_it_from_saved_job_state(self):
+        self._source_tree(2)
+        ns, _ = self._run("Plan and Start", batch_size=100)
+        job = ns["_state"].get_latest_job()
+        hidden = os.path.join(self.tmp.name, "Dest", ".xfilemanager")
+        os.makedirs(hidden)
+        old = _payload(1)
+        with open(os.path.join(hidden, f"transfer_report_{job['uid']}.json"), "w", encoding="utf-8") as f:
+            json.dump(old, f)
+        with open(os.path.join(hidden, f"job_state_{job['uid']}.json.gz"), "wb") as f:
+            f.write(ns["_state"].job_payload_bytes(job["id"]))
+        ns2 = dict(self.ns)
+        ns2["Migration_JSON_Path"] = self.state_path
+        ns2, builds = self._pdf(ns2)
+        self._call(ns2, "Destination folder", "Arabic", destination=os.path.join(self.tmp.name, "Dest"))
+        started = job["created_at"][:16].replace("T", "_").replace(":", "")
+        self.assertTrue(builds[0]["out"].endswith(f"transfer_report_{job['uid']}_{started}_ar.pdf"), builds[0]["out"])
+
+    def test_cell_works_when_notebook_redefines_zip(self):
+        nb = json.loads(NB_PATH.read_text(encoding="utf-8"))
+        self.assertIn("\ndef zip(", "".join(nb["cells"][0]["source"]))
+
+        def notebook_zip(*a, **k):
+            raise AssertionError("notebook zip() called")
+
+        ns = dict(self.ns)
+        ns["zip"] = notebook_zip
+        ns, builds = self._pdf(ns)
+        p = os.path.join(self.tmp.name, "r.json")
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(_payload(2), f)
+        self._call(ns, "Report file", "Arabic", report_json=p, output_pdf=os.path.join(self.tmp.name, "z.pdf"))
+        self.assertEqual(len(builds), 1)
+        if PDF_LIBS:
+            ns["_xfm_build_pdf"] = ns["_xfm_build_pdf_real"]
+            ns["_xfm_build_pdf"](_payload(2), "Arabic", os.path.join(self.tmp.name, "z_real.pdf"))
 
     def test_destination_id_without_cell1_asks_to_run_it(self):
         ns, _ = self._pdf()
