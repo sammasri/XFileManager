@@ -156,7 +156,7 @@ class DestinationStateTests(unittest.TestCase):
             .replace('Source = ""', f'Source = {json.dumps(source)}')
             .replace('Destination = ""', f'Destination = {json.dumps(destination)}')
             .replace("Batch_Size = 100", f"Batch_Size = {batch_size}")
-            .replace("Copy_Workers = 12", f"Copy_Workers = {workers}")
+            .replace("Copy_Workers = 20", f"Copy_Workers = {workers}")
             .replace("Max_Batches = 0", f"Max_Batches = {max_batches}")
             .replace("Preserve_Sharing = True", "Preserve_Sharing = False")
             .replace('State_JSON = ""', f"State_JSON = {json.dumps(self.state_path)}")
