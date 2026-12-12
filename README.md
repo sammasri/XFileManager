@@ -6,33 +6,69 @@ Google Drive, Shared Drive, and `rclone` file management and batch migration too
 - `xfilemanager.ipynb` — Standalone Google Colab notebook (zero external `.py` dependencies):
   - **Cell 0 (`Setups and Drive`)**: Mounts Drive, optionally uploads `migration_state.json` to resume a job, and defines shared migration helpers (`JsonMigrationState`, `split_items_into_batches`, `apply_job_options_policy`, `build_consistency_report`, verification helpers, and JSON download).
   - **Cell 1 (`Drive & Shared Drive Migration`)**: Pure Google Drive / Shared Drive (Drive API v3 + local-to-Drive) migration with `Auto_Split`, `Batch_Size_Limit`, `Verify_Mode`, `Job_Source` / `Config_Source` (see below), job state kept in the destination, and a transfer report.
-  - **Cell 8 (`Rcl0ne Batch Migration`)**: Dedicated `rclone` batch migration cell separated from Drive API management, sharing the same `Auto_Split`, `Verify_Mode`, JSON checkpoint download, and resume/override controls.
+  - **Cell 2 (`Transfer Report PDF`)**: Turns a transfer report into a PDF in English or Arabic (see below).
+  - **Cell 9 (`Rcl0ne Batch Migration`)**: Dedicated `rclone` batch migration cell separated from Drive API management, sharing the same `Auto_Split`, `Verify_Mode`, JSON checkpoint download, and resume/override controls.
 - `migration/` — Python CLI and modular migration engine backed by SQLite (`migration_state.db`):
   - `migrate.py` — CLI (`plan`, `run`, `resume`, `audit`, `status`, `export-json`, `import-json`)
   - `state_db.py` — WAL-enabled SQLite persistence, auto-split batching, and SQLite ↔ JSON export/import (exports the notebook's compact schema 3)
   - `verifier.py` — `checksum` / `size` / `none` verification, crash-recovery deduplication, and deferred audit
   - `drive_engine.py` — Native Google Drive API v3 engine
   - `rclone_engine.py` — Hybrid `rclone` engine
-- `tests/` — Unit tests (`python -m unittest discover -s tests -v`).
+- `tests/` — Unit tests (`python -m unittest discover -s tests -v`). The PDF rendering tests run only when `reportlab`, `arabic-reshaper` and `python-bidi` are installed.
 
 ## Cell 1 operations
 | Operation | What it does |
 | --- | --- |
 | `Plan` | Crawls the source, splits it into batches and saves the job (locally and in the destination). |
 | `Plan and Start` | Plans (or continues the loaded job), then runs every batch in turn until the job is done or a batch halts. |
-| `Resume Job` | Continues an existing job from its next batch through all remaining batches. `Run Next Batch`, `Run All Batches` and `Resume Next Batch` from older forms map here. Set the code-only `Max_Batches` (0 = all) to stop after a number of batches. |
+| `Resume Job` | Continues an existing job from its next batch through all remaining batches. `Run All Batches` from older forms maps here. Set the code-only `Max_Batches` (0 = all) to stop after a number of batches. |
+| `Run Next Batch` | Runs only the next pending batch of the loaded job, then stops (`Run ended: Stopped after 1 batch (Run Next Batch)`). Never plans a job. `Resume Next Batch` from older forms maps here. |
 | `Sync Docs & Sharing`, `Audit`, `Consistency Report`, `Status`, `Show Unverified`, `Download State JSON` | As before; `Status`, `Audit` and `Consistency Report` load the job from the destination when the runtime has no local state. |
 
 ## Cell 1 form
 | Row | Fields | On a loaded job |
 | --- | --- | --- |
 | Operation | `Operation` | |
-| Job | `Job_Source` (`Loaded job` default, `New job`), `Source`, `Destination`, `Transfer_Method`, `State_JSON` | Source, Destination and Transfer_Method define the job and are never changed; a differing `Transfer_Method` is reported as `[Job] Job N keeps Transfer_Method ...`. Destination (or `State_JSON`) is used to find the saved job. |
+| Job | `Job_Source` (`Loaded job` default, `New job`), `Source`, `Destination`, `Transfer_Method`, `Owner_Filter` (`All owners` default, `Owned by me`), `State_JSON` | Source, Destination, Transfer_Method and Owner_Filter define the job and are never changed; a differing `Transfer_Method` or `Owner_Filter` is reported as `[Job] Job N keeps ...`. Destination (or `State_JSON`) is used to find the saved job. |
 | Settings source | `Config_Source` (`Job file` default, `Settings below`) | `Job file` runs with the job's saved settings and lists the form values it did not apply. `Settings below` applies the settings row, saves it to the job, lists each change (`old -> new`) and re-splits pending batches. |
 | Settings | `Copy_Method`, `Verify_Mode`, `Auto_Split`, `Batch_Size`, `Batch_Size_Limit`, `Copy_Workers`, `Preserve_Sharing`, `Notify_Shared_Users`, `Strict_Post_Batch` | Used only with `Settings below`. A new job always uses them. `Verify_Mode = auto` keeps the job's mode. |
 | Run options | `Use_Folder_List_Audit`, `Dry_Run`, `Credentials_File` | Apply to the current run. |
 
 With `Loaded job`, `Plan` and `Plan and Start` continue the job saved for the Destination and plan one only when none exists (`Plan` then just reports the existing job); `Resume Job` never plans. With `New job`, those three operations always plan a new job from the form first. The other operations always work on the loaded job.
+
+## Shared with me source
+`Source` also accepts `Shared with me: folders`, `Shared with me: files` or `Shared with me: folders and files` (pick from the list, or type `Shared with me` or paste the `drive.google.com/drive/shared-with-me` link for folders). Items are copied straight from Shared with me; no shortcut in My Drive is needed.
+
+- Each top-level shared folder becomes a folder in the destination (under `Shared with me/` with `SourceDir -> Dest/`); shared files go next to them.
+- A shared folder or file that is already inside another shared folder (at any depth) is reached through that folder only, so nothing is copied twice. Items are also never listed twice within one job.
+- Top-level items with the same name get ` (2)`, ` (3)`… in the order name, then Drive ID.
+- `Shared with me: files` copies only files shared with you directly, all at the destination root.
+- The Destination folder is never crawled, even when it sits inside a shared folder.
+- Needs `Copy_Method = Drive API (Default)`; the mounted drive used by rsync does not show Shared with me.
+- The job details show a `Shared with me` row: folders and files copied as top-level items, items left out because they sit inside another shared folder, and renamed items.
+- Combine with `Owner_Filter = Owned by me` to copy only your own files out of folders others shared with you.
+
+## Transfer report PDF (Cell 2)
+| Field | Values |
+| --- | --- |
+| `Report_From` | `Loaded job` (the job in this runtime, or the local state file), `Destination folder` (the latest `transfer_report_<uid>.json` in the destination's `.xfilemanager`), `Report file` (a report JSON or a job state file; blank = the report next to the local state, `migration_report.json`) |
+| `Destination_Folder` | For `Destination folder`: a mounted path (`/content/drive/...`), or a folder URL or ID once Cell 1 has run in the runtime |
+| `Report_JSON` | For `Report file` |
+| `Language` | `English` (left to right) or `Arabic` (right to left, Modern Standard Arabic) |
+| `Output_PDF` | Blank = `transfer_report_job<id>_<en/ar>.pdf` next to the local state |
+
+- Works for unfinished jobs too: the report shows the state saved in the JSON (`Progress report`) or `Final report` once the job is complete.
+- Contents: summary card with the data consistency score and status, job figures, how the score is calculated with its breakdown (MD5 / size / metadata checks, copied without a check, not copied yet, failed), checks and failures by reason, runs and speed, and the list of files with issues (failed, manual review, sharing failed) with size, status, reason, error and batch.
+- Data consistency score = files copied and checked ÷ planned files × 100. Files needing manual review are not planned files and are listed separately.
+- More than 100 files with issues: the cell shows a warning with `List all`, `List first 100` and `Cancel` before creating the PDF.
+- Installs `reportlab`, `arabic-reshaper` and `python-bidi` on first use. Arabic uses Noto Sans Arabic (installs `fonts-noto-core` in Colab when missing) and falls back to DejaVu Sans.
+
+## Owner filter
+`Owner_Filter = Owned by me` plans only the files the signed-in account owns (Drive `ownedByMe`):
+
+- Folders are always crawled, so files you own inside folders owned by someone else (for example a folder from *Shared with me*) are found and copied with their folder path. Destination folders are created only where a copied file needs them.
+- Files, Google Docs and shortcuts owned by others are left out of the job. Their count and size are saved in the job and shown as `Not owned by me` in the job details.
+- Shared drive items have no owner and are always kept; local sources are not filtered.
 
 ## Job state in the destination
 Colab runtimes lose local files, so Cell 1 also keeps the job state inside the destination folder:

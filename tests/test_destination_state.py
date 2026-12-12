@@ -31,7 +31,7 @@ class FakeDrive:
         cls._seq = [0]
 
     @classmethod
-    def add(cls, name, parent, mime="application/octet-stream", size=None, md5=None, data=None, props=None, fid=None):
+    def add(cls, name, parent, mime="application/octet-stream", size=None, md5=None, data=None, props=None, fid=None, owned=None, shared=False):
         with cls._lock:
             cls._seq[0] += 1
             fid = fid or f"id{cls._seq[0]}"
@@ -39,6 +39,7 @@ class FakeDrive:
             "id": fid, "name": name, "mimeType": mime, "parents": [parent] if parent else [],
             "size": str(size) if size is not None else None, "md5Checksum": md5, "trashed": False,
             "data": data, "appProperties": props or {}, "modifiedTime": f"2026-12-06T00:00:{cls._seq[0] % 60:02d}Z",
+            "ownedByMe": owned, "sharedWithMe": shared or None,
         }
         return fid
 
@@ -57,6 +58,9 @@ class FakeDrive:
 
     def list_folder(self, fid, include_permissions=False):
         return [self._meta(f) for f in self._children(fid)]
+
+    def list_shared_with_me(self, include_permissions=False):
+        return [self._meta(f) for f in self.store.values() if f.get("sharedWithMe") and not f["trashed"]]
 
     def list_dest_entries(self, fid):
         self.dest_list_calls.append(fid)
@@ -187,6 +191,108 @@ class DestinationStateTests(unittest.TestCase):
         walk("DST", "")
         return sorted(out)
 
+    def _mixed_owner_tree(self):
+        FakeDrive.add("SRC", None, mime="application/vnd.google-apps.folder", fid="SRC", owned=False)
+        FakeDrive.add("DST", None, mime="application/vnd.google-apps.folder", fid="DST")
+        theirs = FakeDrive.add("Theirs", "SRC", mime="application/vnd.google-apps.folder", owned=False)
+        FakeDrive.add("mine.bin", "SRC", size=100, md5="a", owned=True)
+        FakeDrive.add("other.bin", "SRC", size=200, md5="b", owned=False)
+        FakeDrive.add("mine_deep.bin", theirs, size=300, md5="c", owned=True)
+        FakeDrive.add("other_deep.bin", theirs, size=400, md5="d", owned=False)
+        FakeDrive.add("Doc", theirs, mime="application/vnd.google-apps.document", owned=False)
+        FakeDrive.add("no_owner_info.bin", "SRC", size=50, md5="e")
+
+    def test_owned_by_me_filter_copies_only_my_files_and_keeps_the_filter_on_the_job(self):
+        self._mixed_owner_tree()
+        ns, out = self._run("Plan and Start", extra={'Owner_Filter = "All owners"': 'Owner_Filter = "Owned by me"'})
+        self.assertEqual(self._dest_files(), ["Theirs/mine_deep.bin", "mine.bin", "no_owner_info.bin"])
+        job = ns["_state"].get_latest_job()
+        self.assertEqual(job["options"]["owner_filter"], "Owned by me")
+        self.assertEqual(job["options"]["not_owned_skipped"], {"items": 3, "bytes": 600})
+        self.assertIn("Not owned by me", out)
+
+        ns, out = self._run("Resume Job", source="", destination="DST")
+        self.assertIn("keeps Owner_Filter 'Owned by me' (form: 'All owners')", out)
+        self.assertEqual(self._dest_files(), ["Theirs/mine_deep.bin", "mine.bin", "no_owner_info.bin"])
+
+    def test_all_owners_copies_every_file(self):
+        self._mixed_owner_tree()
+        ns, out = self._run("Plan and Start")
+        self.assertEqual(len(self._dest_files()), 6)
+        self.assertNotIn("not_owned_skipped", ns["_state"].get_latest_job()["options"])
+
+    def _shared_with_me_tree(self):
+        folder = "application/vnd.google-apps.folder"
+        FakeDrive.add("DST", None, mime=folder, fid="DST")
+        a = FakeDrive.add("A", "ALICE_ROOT", mime=folder, owned=False, shared=True)
+        FakeDrive.add("a.bin", a, size=10, md5="a", owned=False, shared=True)
+        FakeDrive.add("mine.bin", a, size=20, md5="m", owned=True)
+        b = FakeDrive.add("B", a, mime=folder, owned=False)
+        c = FakeDrive.add("C", b, mime=folder, owned=False, shared=True)
+        FakeDrive.add("c.bin", c, size=30, md5="c", owned=False)
+        d = FakeDrive.add("D", a, mime=folder, owned=False, shared=True)
+        FakeDrive.add("d.bin", d, size=40, md5="d", owned=False)
+        r1 = FakeDrive.add("Reports", "BOB_ROOT", mime=folder, owned=False, shared=True)
+        FakeDrive.add("r1.bin", r1, size=50, md5="r1", owned=False)
+        r2 = FakeDrive.add("Reports", "CAROL_ROOT", mime=folder, owned=False, shared=True)
+        FakeDrive.add("r2.bin", r2, size=60, md5="r2", owned=False)
+        FakeDrive.add("loose.pdf", "BOB_ROOT", size=70, md5="l", owned=False, shared=True)
+        FakeDrive.add("loose.pdf", "CAROL_ROOT", size=80, md5="l2", owned=False, shared=True)
+
+    def _swm(self, source, **kw):
+        return self._run("Plan and Start", source=source, batch_size=100, **kw)
+
+    def test_shared_with_me_folders_skips_nested_shared_folders_and_renames_duplicates(self):
+        self._shared_with_me_tree()
+        ns, out = self._swm("Shared with me: folders")
+        self.assertEqual(self._dest_files(), [
+            "A/B/C/c.bin", "A/D/d.bin", "A/a.bin", "A/mine.bin", "Reports (2)/r2.bin", "Reports/r1.bin",
+        ])
+        job = ns["_state"].get_latest_job()
+        self.assertEqual(job["source_root"], "Shared with me: folders")
+        self.assertEqual(job["options"]["shared_with_me"], {"folders": 2 + 1, "files": 0, "nested": 2, "renamed": 1})
+        self.assertIn("[Transfer Report] Shared with me: 3 folders, 0 files, 2 inside another shared folder, 1 renamed for a duplicate name", out)
+
+        ns, out = self._run("Resume Job", source="shared with me", destination="DST")
+        self.assertEqual(ns["_state"].get_latest_job()["id"], job["id"])
+        self.assertEqual(len(self._dest_files()), 6)
+
+    def test_shared_with_me_folders_and_files_adds_loose_files_once(self):
+        self._shared_with_me_tree()
+        ns, out = self._swm("Shared with me: folders and files", extra={'Transfer_Method = "SourceDir Content -> Dest/"': 'Transfer_Method = "SourceDir -> Dest/"'})
+        files = self._dest_files()
+        self.assertEqual(len(files), 8)
+        self.assertIn("Shared with me/loose.pdf", files)
+        self.assertIn("Shared with me/loose (2).pdf", files)
+        self.assertIn("Shared with me/A/a.bin", files)
+        self.assertNotIn("Shared with me/a.bin", files)
+
+    def test_shared_with_me_files_only_copies_directly_shared_files(self):
+        self._shared_with_me_tree()
+        self._swm("Shared with me: files")
+        self.assertEqual(self._dest_files(), ["a.bin", "loose (2).pdf", "loose.pdf"])
+
+    def test_shared_with_me_with_owner_filter_copies_only_my_files(self):
+        self._shared_with_me_tree()
+        ns, out = self._swm("https://drive.google.com/drive/u/0/shared-with-me", extra={'Owner_Filter = "All owners"': 'Owner_Filter = "Owned by me"'})
+        self.assertEqual(self._dest_files(), ["A/mine.bin"])
+        self.assertEqual(ns["_state"].get_latest_job()["options"]["not_owned_skipped"], {"items": 5, "bytes": 190})
+
+    def test_shared_with_me_does_not_copy_a_destination_inside_a_shared_folder(self):
+        self._shared_with_me_tree()
+        dst = FakeDrive.add("Out", FakeDrive.store["DST"]["id"], mime="application/vnd.google-apps.folder")
+        FakeDrive.store[dst]["parents"] = [next(k for k, f in FakeDrive.store.items() if f["name"] == "D")]
+        FakeDrive.add("old.bin", dst, size=5, md5="o")
+        ns, out = self._swm("Shared with me: folders", destination=dst)
+        paths = [it["relative_path"] for it in ns["_state"].data["items"]]
+        self.assertNotIn("A/D/Out/old.bin", paths)
+        self.assertIn("A/D/d.bin", paths)
+
+    def test_shared_with_me_refuses_rsync(self):
+        self._shared_with_me_tree()
+        with self.assertRaisesRegex(ValueError, "needs Copy_Method 'Drive API"):
+            self._swm("Shared with me: folders", extra={'Copy_Method = "Drive API (Default)"': 'Copy_Method = "rsync + Drive API (Docs & Sharing at End)"'})
+
     def test_plan_and_start_runs_all_batches_and_saves_hidden_state_in_destination(self):
         self._source_tree(5)
         ns, out = self._run("Plan and Start")
@@ -223,7 +329,7 @@ class DestinationStateTests(unittest.TestCase):
         lines = [ln for ln in self.cell1.splitlines() if "#@param" in ln or ln.startswith("#@markdown ###")]
         names = [ln.split(" =")[0] if "#@param" in ln else ln for ln in lines]
         self.assertEqual(names, [
-            "Operation", "#@markdown ### Job", "Job_Source", "Source", "Destination", "Transfer_Method", "State_JSON",
+            "Operation", "#@markdown ### Job", "Job_Source", "Source", "Destination", "Transfer_Method", "Owner_Filter", "State_JSON",
             "#@markdown ### Settings source", "Config_Source",
             "#@markdown ### Settings", "Copy_Method", "Verify_Mode", "Auto_Split", "Batch_Size", "Batch_Size_Limit", "Copy_Workers",
             "Preserve_Sharing", "Notify_Shared_Users", "Strict_Post_Batch",
@@ -324,12 +430,25 @@ class DestinationStateTests(unittest.TestCase):
         _, out = self._run("Resume Job")
         self.assertIn("[Transfer Report] Run ended: No batches left to run", out)
 
-    def test_run_next_batch_from_old_forms_runs_all_remaining(self):
+    def test_run_next_batch_runs_one_batch_and_old_names_map(self):
         self._source_tree(5)
         self._run("Plan")
         ns, out = self._run("Run Next Batch")
+        self.assertEqual([b["status"] for b in ns["_state"].list_batches(job_id=1)], ["DONE", "PLANNED", "PLANNED"])
+        self.assertIn("Mode: next batch only", out)
+        self.assertIn("[Transfer Report] Run ended: Stopped after 1 batch (Run Next Batch)", out)
+        ns, out = self._run("Resume Next Batch")
+        self.assertEqual(ns["Operation"], "Run Next Batch")
+        self.assertEqual([b["status"] for b in ns["_state"].list_batches(job_id=1)], ["DONE", "DONE", "PLANNED"])
+        ns, out = self._run("Run Next Batch")
+        self.assertIn("[Transfer Report] Run ended: All batches done (1 this run)", out)
+        ns, out = self._run("Run All Batches")
         self.assertEqual(ns["Operation"], "Resume Job")
-        self.assertEqual([b["status"] for b in ns["_state"].list_batches(job_id=1)], ["DONE", "DONE", "DONE"])
+
+    def test_run_next_batch_does_not_plan_a_job(self):
+        self._source_tree(2)
+        with self.assertRaisesRegex(ValueError, "No Drive migration job found"):
+            self._run("Run Next Batch")
 
     def test_stop_in_colab_saves_state_and_reports_reason(self):
         prog_cls, boxes = self._html_progress()

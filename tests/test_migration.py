@@ -654,8 +654,8 @@ class MigrationTests(unittest.TestCase):
         self.assertNotIn("rclone", second_cell_src.lower())
         self.assertNotIn("Rclone_Config", second_cell_src)
 
-        # Verify Rcl0ne Batch Migration cell (Cell 8) exists and has required controls
-        rclone_cell_src = "".join(nb["cells"][8]["source"])
+        # Verify Rcl0ne Batch Migration cell (Cell 9) exists and has required controls
+        rclone_cell_src = "".join(nb["cells"][9]["source"])
         self.assertIn("Rcl0ne Batch Migration", rclone_cell_src)
         self.assertIn("Auto_Split", rclone_cell_src)
         self.assertIn("Override_Job_Settings", rclone_cell_src)
@@ -1008,14 +1008,14 @@ class MigrationTests(unittest.TestCase):
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         self.assertIn("class MigProgress", "".join(nb["cells"][0]["source"]))
         self.assertIn("MigProgress", "".join(nb["cells"][1]["source"]))
-        self.assertIn("MigProgress", "".join(nb["cells"][8]["source"]))
+        self.assertIn("MigProgress", "".join(nb["cells"][9]["source"]))
 
     def test_same_cell_auto_resume_hidden_ids_and_download_link(self) -> None:
         nb_path = Path(__file__).resolve().parent.parent / "xfilemanager.ipynb"
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         cell0_src = "".join(nb["cells"][0]["source"])
         cell1_src = "".join(nb["cells"][1]["source"])
-        cell8_src = "".join(nb["cells"][8]["source"])
+        cell8_src = "".join(nb["cells"][9]["source"])
 
         # Batch_ID and Job_ID must NOT appear as #@param widgets in Cell 1 or Cell 8
         for src in (cell1_src, cell8_src):
@@ -1091,7 +1091,7 @@ class _DriveAPIClient:
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         cell0_src = "".join(nb["cells"][0]["source"])
         cell1_src = "".join(nb["cells"][1]["source"])
-        cell8_src = "".join(nb["cells"][8]["source"])
+        cell8_src = "".join(nb["cells"][9]["source"])
 
         shared_start = cell0_src.index("# ---- Shared Migration Constants & Helpers")
         shared_end = cell0_src.index("# Assuming these helper functions/regexes exist in your environment")
@@ -1804,7 +1804,7 @@ class _DriveAPIClient:
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         cell0_src = "".join(nb["cells"][0]["source"])
         cell1_src = "".join(nb["cells"][1]["source"])
-        cell8_src = "".join(nb["cells"][8]["source"])
+        cell8_src = "".join(nb["cells"][9]["source"])
 
         shared_start = cell0_src.index("# ---- Shared Migration Constants & Helpers")
         shared_end = cell0_src.index("# Assuming these helper functions/regexes exist in your environment")
