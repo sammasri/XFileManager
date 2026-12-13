@@ -43,6 +43,16 @@ def _payload(n_issues=3, final=True):
         "sharing": {"items_with_shares": 0, "applied": 0, "partial": 0, "failed": 0, "pending": 0},
         "batches": {"total_batches": 2, "done_batches": 2, "failed_batches": 0, "running_batches": 0, "planned_batches": 0},
         "error_count": n_issues, "error_files": [_issue(i) for i in range(n_issues)],
+        "file_types": {
+            "types": [{"key": "video", "items": 20, "bytes": 1200, "planned_items": 20, "planned_bytes": 1200},
+                      {"key": "image", "items": 140, "bytes": 600, "planned_items": 143, "planned_bytes": 680},
+                      {"key": "google", "items": 37, "bytes": 100, "planned_items": 37, "planned_bytes": 120}],
+            "formats": [{"key": ".jpg", "items": 140, "bytes": 600, "planned_items": 143, "planned_bytes": 680},
+                        {"key": "google:document", "items": 30, "bytes": 80, "planned_items": 30, "planned_bytes": 100},
+                        {"key": ".mp4", "items": 20, "bytes": 1200, "planned_items": 20, "planned_bytes": 1200},
+                        {"key": "google:spreadsheet", "items": 6, "bytes": 20, "planned_items": 6, "planned_bytes": 20},
+                        {"key": "google:jam", "items": 1, "bytes": 0, "planned_items": 1, "planned_bytes": 0}],
+        },
     }
     return {"report_type": "FINAL_JOB_REPORT", "generated_at": rep["generated_at"], "job_id": 7, "source_root": "SRC",
             "dest_root": "DST", "options": {}, "consistency_report": rep}
@@ -225,14 +235,79 @@ class ReportPdfTests(unittest.TestCase):
         self.assertEqual([r["status"] for r in rows], ["FAILED", "FAILED", "FAILED", "SHARING_PARTIAL"])
         self.assertIsNone(ns["xfm_consistency_score"]({})["value"])
 
+    def test_classify_file_format(self):
+        c = self.ns["classify_file_format"]
+        self.assertEqual(c("Clip.MP4", "video/mp4"), ("video", ".mp4"))
+        self.assertEqual(c("IMG_1.heic", "application/octet-stream"), ("image", ".heic"))
+        self.assertEqual(c("report.docx", None), ("document", ".docx"))
+        self.assertEqual(c("budget.xlsx", None), ("spreadsheet", ".xlsx"))
+        self.assertEqual(c("Plan", "application/vnd.google-apps.document"), ("google", "google:document"))
+        self.assertEqual(c("Data.xlsx", "application/vnd.google-apps.spreadsheet"), ("google", "google:spreadsheet"))
+        self.assertEqual(c("README", "text/plain"), ("document", ""))
+        self.assertEqual(c(".bashrc", None), ("other", ""))
+        self.assertEqual(c("scan", "image/png"), ("image", ""))
+        self.assertEqual(c("name.with spaces", None), ("other", ""))
+        self.assertEqual(c("a.tar.gz", None), ("archive", ".gz"))
+        self.assertEqual(self.ns["xfm_format_label"]("google:form"), "Google Forms")
+        self.assertEqual(self.ns["xfm_format_label"]("google:vid"), "Google file (vid)")
+        self.assertEqual(self.ns["xfm_format_label"](""), "No extension")
+
+    def test_summarize_file_types(self):
+        items = [
+            {"name": "a.mp4", "size": 100, "status": "VERIFIED"},
+            {"name": "b.mp4", "size": 50, "status": "PENDING"},
+            {"name": "c.jpg", "size": 10, "status": "COPIED_UNVERIFIED"},
+            {"name": "d.JPG", "size": 5, "status": "FAILED"},
+            {"name": "Doc", "mime_type": "application/vnd.google-apps.document", "status": "VERIFIED"},
+            {"name": "link", "mime_type": "application/vnd.google-apps.shortcut", "status": "MANUAL_REVIEW"},
+        ]
+        ft = self.ns["summarize_file_types"](items)
+        types = {r["key"]: r for r in ft["types"]}
+        self.assertEqual([r["key"] for r in ft["types"]], ["video", "image", "google"])
+        self.assertEqual((types["video"]["items"], types["video"]["bytes"], types["video"]["planned_items"], types["video"]["planned_bytes"]),
+                         (1, 100, 2, 150))
+        self.assertEqual((types["image"]["items"], types["image"]["planned_items"]), (1, 2))
+        self.assertEqual([r["key"] for r in ft["formats"]], [".jpg", ".mp4", "google:document"])
+        folded = self.ns["summarize_file_types"](items, format_limit=2)["formats"]
+        self.assertEqual([r["key"] for r in folded], [".jpg", "*"])
+        self.assertEqual((folded[1]["formats"], folded[1]["items"], folded[1]["planned_items"]), (2, 2, 3))
+
+    def test_report_and_cell1_output_have_bytes_and_file_types(self):
+        FakeDrive = tds.FakeDrive
+        FakeDrive.add("SRC", None, mime="application/vnd.google-apps.folder", fid="SRC")
+        FakeDrive.add("DST", None, mime="application/vnd.google-apps.folder", fid="DST")
+        for name, size in (("a.mp4", 4000), ("b.MP4", 3000), ("c.jpg", 200), ("notes", 7)):
+            FakeDrive.add(name, "SRC", size=size, md5=f"m_{name}")
+        ns, out = self._run("Plan and Start", batch_size=100)
+        rep = ns["_state"].get_consistency_report()
+        types = {r["key"]: (r["items"], r["bytes"]) for r in rep["file_types"]["types"]}
+        self.assertEqual(types, {"video": (2, 7000), "image": (1, 200), "other": (1, 7)})
+        self.assertEqual([(r["key"], r["items"]) for r in rep["file_types"]["formats"]], [(".mp4", 2), ("", 1), (".jpg", 1)])
+        self.assertIn("7,207 / 7,207", out)
+        self.assertIn("Video 2/2 (6.84 KB)", out)
+        self.assertIn(".mp4 2, No extension 1, .jpg 1", out)
+        with open(os.path.join(self.tmp.name, "migration_report.json"), encoding="utf-8") as f:
+            self.assertIn("file_types", json.load(f)["consistency_report"])
+
+    def test_format_rows_fold_past_limit(self):
+        ns, _ = self._pdf()
+        rep = _payload(0)["consistency_report"]
+        self.assertEqual(len(ns["xfm_format_rows"](rep)), 5)
+        rows = ns["xfm_format_rows"](rep, limit=3)
+        self.assertEqual([r["key"] for r in rows], [".jpg", "google:document", "*"])
+        self.assertEqual((rows[2]["formats"], rows[2]["items"], rows[2]["bytes"]), (3, 27, 1220))
+        self.assertEqual(ns["xfm_format_rows"]({}), [])
+
     def test_both_languages_have_every_string(self):
         ns, _ = self._pdf()
-        for table in ("_XFM_PDF_STRINGS", "_XFM_PDF_REASONS", "_XFM_PDF_ITEM_STATUS"):
+        for table in ("_XFM_PDF_STRINGS", "_XFM_PDF_REASONS", "_XFM_PDF_ITEM_STATUS", "_XFM_PDF_FILE_TYPES", "_XFM_PDF_GOOGLE_FORMATS"):
             for key, pair in ns[table].items():
                 self.assertEqual(len(pair), 2, key)
                 self.assertTrue(all(pair), key)
         for key, (label, meaning, _) in ns["_XFM_PDF_STATUS"].items():
             self.assertTrue(all(label) and all(meaning), key)
+        self.assertEqual(set(ns["_XFM_PDF_FILE_TYPES"]), set(ns["XFM_FILE_TYPE_ORDER"]))
+        self.assertEqual(set(ns["_XFM_PDF_GOOGLE_FORMATS"]), set(ns["XFM_GOOGLE_FORMAT_LABELS"]))
 
     @unittest.skipUnless(PDF_LIBS, "reportlab, arabic-reshaper and python-bidi are not installed")
     def test_real_pdf_in_english_and_arabic(self):
@@ -246,6 +321,9 @@ class ReportPdfTests(unittest.TestCase):
             with open(out, "rb") as f:
                 self.assertEqual(f.read(5), b"%PDF-")
             self.assertGreater(os.path.getsize(out), 10000)
+        old = _payload(0)
+        del old["consistency_report"]["file_types"]
+        ns["_xfm_build_pdf"](old, "Arabic", os.path.join(self.tmp.name, "r_old.pdf"))
 
     @unittest.skipUnless(PDF_LIBS, "reportlab, arabic-reshaper and python-bidi are not installed")
     def test_bidi_mirrors_brackets_and_keeps_numbers_in_order(self):

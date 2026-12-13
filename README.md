@@ -59,7 +59,7 @@ With `Loaded job`, `Plan` and `Plan and Start` continue the job saved for the De
 - The PDF is saved next to the local state as `transfer_report_<job uid>_<job start, YYYY-MM-DD_HHMM UTC>_<ar/en>.pdf`, the name of the job's JSON report plus the job's start and the language. Reports saved before this change get the start from the job state saved next to them; without it the date is left out.
 
 - Works for unfinished jobs too: the report shows the state saved in the JSON (`Progress report`) or `Final report` once the job is complete.
-- Contents: summary card with the data consistency score and status, job figures, how the score is calculated with its breakdown (MD5 / size / metadata checks, copied without a check, not copied yet, failed), checks and failures by reason, runs and speed, and the list of files with issues (failed, manual review, sharing failed) with size, status, reason, error and batch.
+- Contents: summary card with the data consistency score and status, job figures (with the exact bytes transferred and planned), how the score is calculated with its breakdown (MD5 / size / metadata checks, copied without a check, not copied yet, failed), checks and failures by reason, files by type and by format (files, planned files, size and exact bytes; past 25 rows the rest are folded into `Other formats`), runs and speed, and the list of files with issues (failed, manual review, sharing failed) with size, status, reason, error and batch.
 - Data consistency score = files copied and checked ÷ planned files × 100. Files needing manual review are not planned files and are listed separately.
 - More than 100 files with issues: the cell shows a warning with `List all`, `List first 100` and `Cancel` before creating the PDF.
 - Installs `reportlab`, `arabic-reshaper` and `python-bidi` on first use. Arabic uses Noto Sans Arabic (installs `fonts-noto-core` in Colab when missing) and falls back to DejaVu Sans.
@@ -103,6 +103,8 @@ Colab runtimes lose local files, so Cell 1 also keeps the job state inside the d
 ## Transfer report
 Shown after every run (`Final Transfer Report` once the job is complete), written next to the local state as `migration_report.json`, and saved in the destination. It contains:
 - Transferred size and items against the planned baseline, remaining size, batch progress.
+- Exact bytes transferred and planned.
+- Files by type and by format (`file_types`): files transferred, planned files and bytes for each. Types: video, images, audio, documents, spreadsheets, presentations, archives, Google files, other; the type comes from the file extension, then from the MIME type. Formats are the lower-case extension (`.mp4`), the Google file kind (Google Docs, Google Sheets, ...) or no extension; past 200 formats the rest are folded into one row. Files needing manual review are not counted.
 - Run ended: why the run stopped (all batches done, halted at a batch with its reason and the items not done, stopped by the user, `Max_Batches` reached, nothing left to run).
 - This run: bytes and files copied, elapsed time, MB/s, files/s, throttled requests.
 - Job throughput across all runs (`throughput`) and a per-batch `run_log` stored in the job.
