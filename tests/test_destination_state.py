@@ -365,8 +365,10 @@ class DestinationStateTests(unittest.TestCase):
             "#@markdown ### Settings source", "Config_Source",
             "#@markdown ### Settings", "Copy_Method", "Verify_Mode", "Auto_Split", "Batch_Size", "Batch_Size_Limit", "Copy_Workers",
             "Preserve_Sharing", "Notify_Shared_Users", "Strict_Post_Batch",
+            "#@markdown ### Resync & Conflicts", "Resync_Both_Modified", "Resync_Dest_Only_Modified", "Resync_Moved_Files",
             "#@markdown ### Run options", "Use_Folder_List_Audit", "Dry_Run", "Credentials_File",
         ])
+        self.assertIn('"Analyze Changes", "Analyze and Resync", "Resync Changes"', self.cell1)
         self.assertIn('Transfer_Method = "SourceDir -> Dest/" #@param ["SourceDir -> Dest/", "SourceDir Content -> Dest/"]', self.cell1)
         self.assertIn('Job_Source = "Loaded job" #@param ["Loaded job", "New job"]', self.cell1)
         self.assertIn('Config_Source = "Job file" #@param ["Job file", "Settings below"]', self.cell1)
