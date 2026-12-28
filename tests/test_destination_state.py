@@ -927,6 +927,97 @@ class DestinationStateTests(unittest.TestCase):
         self.assertIn("keeps Owned_By 'me' (form: 'all')", out2)
         self.assertEqual(ns2["_state"].loaded_schema_version, 3)
 
+    def test_source_textbox_form_and_parser_validation(self):
+        self.assertIn('Source = "" #@param {type:"string"}', self.cell1)
+        self.assertNotIn('Shared with me: folders and files"] {allow-input: true}', self.cell1)
+        ns, _ = self._run("Status")
+        parse = ns["_parse_source_spec"]
+        fmt = ns["_format_source_spec"]
+
+        self.assertEqual(parse("swm"), [{"kind": "swm", "scope": "all", "names": None, "raw": "swm"}])
+        self.assertEqual(parse("swm:d"), [{"kind": "swm", "scope": "folders", "names": None, "raw": "swm:d"}])
+        self.assertEqual(parse("swm:f"), [{"kind": "swm", "scope": "files", "names": None, "raw": "swm:f"}])
+        self.assertEqual(
+            parse("SWM:d<item1, item2>"),
+            [{"kind": "swm", "scope": "folders", "names": ["item1", "item2"], "raw": "SWM:d<item1, item2>"}],
+        )
+        self.assertEqual(
+            parse("swm:f<file 1, file2>"),
+            [{"kind": "swm", "scope": "files", "names": ["file 1", "file2"], "raw": "swm:f<file 1, file2>"}],
+        )
+        self.assertEqual(
+            parse("swm<Alpha, Beta>"),
+            [{"kind": "swm", "scope": "all", "names": ["Alpha", "Beta"], "raw": "swm<Alpha, Beta>"}],
+        )
+        # Combined with quoted path containing comma
+        comb = parse('"/content/drive/MyDrive/A, B", Path2, SWM:d<item1, "item, 2">')
+        self.assertEqual(len(comb), 3)
+        self.assertEqual(comb[0]["value"], "/content/drive/MyDrive/A, B")
+        self.assertEqual(comb[1]["value"], "Path2")
+        self.assertEqual(comb[2]["names"], ["item1", "item, 2"])
+        self.assertEqual(fmt(comb), '"/content/drive/MyDrive/A, B", Path2, SWM:d<item1, "item, 2">')
+
+        # Validation errors
+        for bad in ("swm:x", "swm:d<>", "swm:d<sub/folder>", r"swm:f<a\b>", "swm:d<https://x>", '"unclosed', "swm:d<unclosed"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    parse(bad)
+
+    def test_source_swm_named_combined_and_filters_override(self):
+        folder = "application/vnd.google-apps.folder"
+        FakeDrive.add("DST", None, mime=folder, fid="DST")
+        local_src = FakeDrive.add("MySrc", "MYDRIVE", mime=folder, fid="MYSRC")
+        FakeDrive.add("local.bin", local_src, size=10, md5="loc")
+        a = FakeDrive.add("AliceDir", "ALICE_ROOT", mime=folder, owned=False, shared=True,
+                          sharing_user={"emailAddress": "alice@example.com"})
+        FakeDrive.add("a.bin", a, size=20, md5="a")
+        b = FakeDrive.add("BobDir", "BOB_ROOT", mime=folder, owned=False, shared=True,
+                          sharing_user={"emailAddress": "bob@example.com"})
+        FakeDrive.add("b.bin", b, size=30, md5="b")
+        FakeDrive.add("loose.pdf", "ALICE_ROOT", mime="application/pdf", size=40, md5="l",
+                      owned=False, shared=True, sharing_user={"emailAddress": "alice@example.com"})
+        FakeDrive.add("other.pdf", "BOB_ROOT", mime="application/pdf", size=50, md5="o",
+                      owned=False, shared=True, sharing_user={"emailAddress": "bob@example.com"})
+
+        # Named SWM folders + missing name warning
+        ns, out = self._swm("SWM:d<AliceDir, MissingOne>")
+        self.assertEqual(self._dest_files(), ["AliceDir/a.bin"])
+        self.assertEqual(ns["_state"].get_latest_job()["options"]["shared_with_me"]["missing_names"], ["MissingOne"])
+        self.assertIn("SWM not found", out)
+
+        # Named SWM files
+        FakeDrive.reset()
+        FakeDrive.add("DST", None, mime=folder, fid="DST")
+        FakeDrive.add("loose.pdf", "ALICE_ROOT", mime="application/pdf", size=40, md5="l", owned=False, shared=True)
+        FakeDrive.add("other.pdf", "BOB_ROOT", mime="application/pdf", size=50, md5="o", owned=False, shared=True)
+        self._swm("swm:f<loose.pdf>", extra={'Job_Source = "Loaded job"': 'Job_Source = "New job"'})
+        self.assertEqual(self._dest_files(), ["loose.pdf"])
+
+        # Combined My Drive path + SWM named folder in one job
+        FakeDrive.reset()
+        FakeDrive.add("DST", None, mime=folder, fid="DST")
+        s1 = FakeDrive.add("MySrc", "MYDRIVE", mime=folder, fid="MYSRC")
+        FakeDrive.add("local.bin", s1, size=10, md5="loc")
+        a2 = FakeDrive.add("AliceDir", "ALICE_ROOT", mime=folder, owned=False, shared=True,
+                           sharing_user={"emailAddress": "alice@example.com"})
+        FakeDrive.add("a.bin", a2, size=20, md5="a")
+        b2 = FakeDrive.add("BobDir", "BOB_ROOT", mime=folder, owned=False, shared=True,
+                           sharing_user={"emailAddress": "bob@example.com"})
+        FakeDrive.add("b.bin", b2, size=30, md5="b")
+        self._swm("MYSRC, SWM:d<AliceDir, BobDir>", extra={
+            'Job_Source = "Loaded job"': 'Job_Source = "New job"',
+            'SWM_Shared_By = ""': 'SWM_Shared_By = "alice@example.com"',
+        })
+        # Filter overrode SWM:d<AliceDir, BobDir>: BobDir excluded, MySrc kept!
+        self.assertEqual(self._dest_files(), ["AliceDir/a.bin", "MySrc/local.bin"])
+
+        # Combined source refuses rsync
+        with self.assertRaisesRegex(ValueError, "needs Copy_Method 'Drive API"):
+            self._swm("MYSRC, SWM:d<AliceDir>", extra={
+                'Job_Source = "Loaded job"': 'Job_Source = "New job"',
+                'Copy_Method = "Drive API (Default)"': 'Copy_Method = "rsync + Drive API (Docs & Sharing at End)"',
+            })
+
 
 if __name__ == "__main__":
     unittest.main()

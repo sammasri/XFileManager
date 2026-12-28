@@ -29,7 +29,7 @@ Google Drive, Shared Drive, and `rclone` file management and batch migration too
 | Row | Fields | On a loaded job |
 | --- | --- | --- |
 | Operation | `Operation` | |
-| Job | `Job_Source` (`Loaded job` default, `New job`), `Source`, `Destination`, `Transfer_Method`, `State_JSON` | Source, Destination, Transfer_Method, filters and shortcut options define the job and are never changed; differing values are reported as `[Job] Job N keeps ...`. Destination (or `State_JSON`) is used to find the saved job. |
+| Job | `Job_Source` (`Loaded job` default, `New job`), `Source` (textbox), `Destination`, `Transfer_Method`, `State_JSON` | `Source` accepts a comma-separated list of paths/URLs/IDs and `SWM` expressions (`swm`, `swm:d`, `swm:f`, `SWM:d<name1, name2>`, `swm:f<file1, file2>`, `swm<...>`). Filters override the input lists. Source, Destination, Transfer_Method, filters and shortcut options define the job and are never changed on a loaded job. |
 | Shared with me (top-level only) | `SWM_Owned_By`, `SWM_Shared_By`, `SWM_Shared_To`, `SWM_Type` (`All`, `Folders`, `Video`, …) | Filters only items listed directly in *Shared with me* (never files inside shared folders). Intersects with the `Source` scope. |
 | Filters (all crawled levels) | `Owned_By` (replaces `Owner_Filter`), `Shared_By`, `Shared_To`, `File_Type` (`All`, `Video`, …) | Comma-separated emails (spaces/empty entries ignored; blank = all; `me` = account email / `ownedByMe`). Shared Drive items have no owner so `Owned_By` keeps them and `Shared_By` won't match them. Folders are always walked. |
 | Shortcuts | `Shortcut_Handling` (default `Recreate shortcut (original)`), `MyDrive_Shortcut_Handling` (default `Recreate shortcut (in-plan -> new, else original)`), `Point_In_Plan_To_New_Copy` (`True` default) | Shortcuts are **not** copied as content by default; they are recreated pointing to the original target (or to the newly copied target when inside the transfer plan and `Point_In_Plan_To_New_Copy` is on). Content copying is strictly opt-in. `is_owned_in_my_drive` is evaluated lazily only when the two dropdowns pick different actions. |
@@ -40,7 +40,17 @@ Google Drive, Shared Drive, and `rclone` file management and batch migration too
 With `Loaded job`, `Plan` and `Plan and Start` continue the job saved for the Destination and plan one only when none exists (`Plan` then just reports the existing job); `Resume Job` never plans. With `New job`, those three operations always plan a new job from the form first. The other operations always work on the loaded job.
 
 ## Shared with me source
-`Source` also accepts `Shared with me: folders`, `Shared with me: files` or `Shared with me: folders and files` (pick from the list, or type `Shared with me` or paste the `drive.google.com/drive/shared-with-me` link for folders). Items are copied straight from Shared with me; no shortcut in My Drive is needed.
+`Source` is a textbox accepting a **comma-separated list** (quote paths or names containing commas with `"..."` or `'...'`) combining Drive paths/URLs/IDs, local paths, and `SWM` expressions (case-insensitive; **top-level item names only, never paths** inside `<...>`):
+
+- `swm` — all Shared with me items (folders and files)
+- `swm:d` / `SWM:d<item1, item2>` — all Shared with me folders, or only those named top-level folders
+- `swm:f` / `swm:f<file1, file2>` — all Shared with me files, or only those named top-level files
+- `swm<item1, item2>` — only those named top-level items (folders or files)
+- Combined example: `"/content/drive/MyDrive/A, B", Path2, SWM:d<item1, item2>`
+- Legacy labels (`Shared with me: folders` / `files` / `folders and files`) and the `drive.google.com/drive/shared-with-me` URL still work.
+- **Filters override/narrow the input lists** (e.g. `SWM_Shared_By` or `SWM_Type` drops non-matching items even when listed in `Source`).
+
+Items are copied straight from Shared with me; no shortcut in My Drive is needed.
 
 - Each top-level shared folder becomes a folder in the destination (under `Shared with me/` with `SourceDir -> Dest/`); shared files go next to them.
 - A shared folder or file that is already inside another shared folder (at any depth) is reached through that folder only, so nothing is copied twice. Items are also never listed twice within one job.
