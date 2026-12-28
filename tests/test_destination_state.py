@@ -31,21 +31,36 @@ class FakeDrive:
         cls._seq = [0]
 
     @classmethod
-    def add(cls, name, parent, mime="application/octet-stream", size=None, md5=None, data=None, props=None, fid=None, owned=None, shared=False):
+    def add(cls, name, parent, mime="application/octet-stream", size=None, md5=None, data=None, props=None, fid=None,
+            owned=None, shared=False, owners=None, sharing_user=None, permissions=None, drive_id=None, shortcut_target=None, shortcut_mime=None, trashed=False):
         with cls._lock:
             cls._seq[0] += 1
             fid = fid or f"id{cls._seq[0]}"
+        sd = {"targetId": shortcut_target} if shortcut_target is not None else None
+        if sd is not None and shortcut_mime is not None:
+            sd["targetMimeType"] = shortcut_mime
         cls.store[fid] = {
             "id": fid, "name": name, "mimeType": mime, "parents": [parent] if parent else [],
-            "size": str(size) if size is not None else None, "md5Checksum": md5, "trashed": False,
+            "size": str(size) if size is not None else None, "md5Checksum": md5, "trashed": trashed,
             "data": data, "appProperties": props or {}, "modifiedTime": f"2026-12-06T00:00:{cls._seq[0] % 60:02d}Z",
             "ownedByMe": owned, "sharedWithMe": shared or None,
+            "owners": owners, "sharingUser": sharing_user, "permissions": permissions,
+            "driveId": drive_id, "shortcutDetails": sd, "shared": bool(permissions) or bool(shared),
         }
         return fid
 
     def __init__(self, creds_file=None):
         self.throttle_cb = None
         self._fresh = set()
+
+    def _get_auth_email(self):
+        return "me@example.com"
+
+    def get_my_drive_root_id(self):
+        return "MYDRIVE"
+
+    def list_permissions(self, fid):
+        return list((self.store.get(fid) or {}).get("permissions") or [])
 
     def _meta(self, f):
         return {k: v for k, v in f.items() if k != "data" and v is not None}
@@ -66,7 +81,7 @@ class FakeDrive:
         self.dest_list_calls.append(fid)
         return self.list_folder(fid)
 
-    def get_meta(self, fid):
+    def get_meta(self, fid, include_permissions=False):
         return self._meta(self.store[fid])
 
     def is_fresh_folder(self, fid):
@@ -90,6 +105,18 @@ class FakeDrive:
             raise RuntimeError(self.copy_error)
         src = self.store[src_id]
         fid = self.add(name, dst_parent_id, mime=src["mimeType"], size=src["size"], md5=src["md5Checksum"])
+        return self._meta(self.store[fid])
+
+    def create_shortcut(self, dst_parent_id, name, target_id):
+        if self.copy_error:
+            raise RuntimeError(self.copy_error)
+        t = self.store.get(target_id) or {}
+        fid = self.add(
+            name, dst_parent_id,
+            mime="application/vnd.google-apps.shortcut",
+            shortcut_target=target_id,
+            shortcut_mime=t.get("mimeType"),
+        )
         return self._meta(self.store[fid])
 
     def find_files(self, q, fields="id,name"):
@@ -204,15 +231,16 @@ class DestinationStateTests(unittest.TestCase):
 
     def test_owned_by_me_filter_copies_only_my_files_and_keeps_the_filter_on_the_job(self):
         self._mixed_owner_tree()
-        ns, out = self._run("Plan and Start", extra={'Owner_Filter = "All owners"': 'Owner_Filter = "Owned by me"'})
+        ns, out = self._run("Plan and Start", extra={'Owned_By = ""': 'Owned_By = " me , , " '})
         self.assertEqual(self._dest_files(), ["Theirs/mine_deep.bin", "mine.bin", "no_owner_info.bin"])
         job = ns["_state"].get_latest_job()
         self.assertEqual(job["options"]["owner_filter"], "Owned by me")
+        self.assertEqual(job["options"]["owned_by"], "me")
         self.assertEqual(job["options"]["not_owned_skipped"], {"items": 3, "bytes": 600})
         self.assertIn("Not owned by me", out)
 
         ns, out = self._run("Resume Job", source="", destination="DST")
-        self.assertIn("keeps Owner_Filter 'Owned by me' (form: 'All owners')", out)
+        self.assertIn("keeps Owned_By 'me' (form: 'all')", out)
         self.assertEqual(self._dest_files(), ["Theirs/mine_deep.bin", "mine.bin", "no_owner_info.bin"])
 
     def test_all_owners_copies_every_file(self):
@@ -274,7 +302,7 @@ class DestinationStateTests(unittest.TestCase):
 
     def test_shared_with_me_with_owner_filter_copies_only_my_files(self):
         self._shared_with_me_tree()
-        ns, out = self._swm("https://drive.google.com/drive/u/0/shared-with-me", extra={'Owner_Filter = "All owners"': 'Owner_Filter = "Owned by me"'})
+        ns, out = self._swm("https://drive.google.com/drive/u/0/shared-with-me", extra={'\nOwned_By = ""': '\nOwned_By = "me"'})
         self.assertEqual(self._dest_files(), ["A/mine.bin"])
         self.assertEqual(ns["_state"].get_latest_job()["options"]["not_owned_skipped"], {"items": 5, "bytes": 190})
 
@@ -307,7 +335,7 @@ class DestinationStateTests(unittest.TestCase):
         self.assertEqual(set(hidden), {state_name, report_name})
         self.assertEqual(hidden[state_name]["appProperties"], {"xfm_kind": "state", "xfm_uid": job["uid"]})
         payload = json.loads(gzip.decompress(hidden[state_name]["data"]))
-        self.assertEqual(payload["schema_version"], 3)
+        self.assertEqual(payload["schema_version"], 4)
         self.assertEqual(len(payload["jobs"]), 1)
         self.assertEqual(len(payload["items_rows"]), 5)
 
@@ -329,7 +357,10 @@ class DestinationStateTests(unittest.TestCase):
         lines = [ln for ln in self.cell1.splitlines() if "#@param" in ln or ln.startswith("#@markdown ###")]
         names = [ln.split(" =")[0] if "#@param" in ln else ln for ln in lines]
         self.assertEqual(names, [
-            "Operation", "#@markdown ### Job", "Job_Source", "Source", "Destination", "Transfer_Method", "Owner_Filter", "State_JSON",
+            "Operation", "#@markdown ### Job", "Job_Source", "Source", "Destination", "Transfer_Method", "State_JSON",
+            "#@markdown ### Shared with me (top-level only)", "SWM_Owned_By", "SWM_Shared_By", "SWM_Shared_To", "SWM_Type",
+            "#@markdown ### Filters (all crawled levels)", "Owned_By", "Shared_By", "Shared_To", "File_Type",
+            "#@markdown ### Shortcuts", "Shortcut_Handling", "MyDrive_Shortcut_Handling", "Point_In_Plan_To_New_Copy",
             "#@markdown ### Settings source", "Config_Source",
             "#@markdown ### Settings", "Copy_Method", "Verify_Mode", "Auto_Split", "Batch_Size", "Batch_Size_Limit", "Copy_Workers",
             "Preserve_Sharing", "Notify_Shared_Users", "Strict_Post_Batch",
@@ -686,6 +717,215 @@ class DestinationStateTests(unittest.TestCase):
         self.assertEqual(dm["a/d"], "ROOT/a/d")
         self.assertEqual(sorted(calls), sorted([("ROOT", "a"), ("ROOT", "e"), ("KNOWN_AB", "c"), ("ROOT/a", "d")]))
         self.assertNotIn(("ROOT/a", "b"), calls)
+
+    def _shortcut_tree(self):
+        folder = "application/vnd.google-apps.folder"
+        sc_mime = "application/vnd.google-apps.shortcut"
+        FakeDrive.add("MYDRIVE", None, mime=folder, fid="MYDRIVE", owned=True)
+        FakeDrive.add("SRC", "MYDRIVE", mime=folder, fid="SRC", owned=True)
+        FakeDrive.add("DST", "MYDRIVE", mime=folder, fid="DST", owned=True)
+        # Target inside plan: folder + file + empty folder
+        in_dir = FakeDrive.add("InPlanDir", "SRC", mime=folder, owned=True)
+        in_file = FakeDrive.add("in.bin", in_dir, size=100, md5="in", owned=True)
+        empty_dir = FakeDrive.add("EmptyInPlan", "SRC", mime=folder, owned=True)
+        # Target owned by me in My Drive, OUTSIDE transfer plan
+        out_dir = FakeDrive.add("OutPlanDir", "MYDRIVE", mime=folder, owned=True)
+        FakeDrive.add("out.bin", out_dir, size=200, md5="out", owned=True)
+        out_file = FakeDrive.add("out_file.bin", "MYDRIVE", size=300, md5="of", owned=True)
+        # External target (owned by someone else, not in My Drive)
+        ext_dir = FakeDrive.add("ExtDir", "ALICE_ROOT", mime=folder, owned=False)
+        FakeDrive.add("ext.bin", ext_dir, size=400, md5="ext", owned=False)
+        ext_file = FakeDrive.add("ext_file.bin", "ALICE_ROOT", size=500, md5="ef", owned=False)
+        # Shared Drive target (has driveId, not in My Drive)
+        sd_file = FakeDrive.add("sd.bin", "SD_ROOT", size=600, md5="sd", owned=True, drive_id="TEAMDRIVE1")
+        # Shortcuts placed in SRC (note forward references before targets appear)
+        FakeDrive.add("sc_in_file", "SRC", mime=sc_mime, shortcut_target=in_file, shortcut_mime="application/octet-stream", owned=True)
+        FakeDrive.add("sc_in_dir", "SRC", mime=sc_mime, shortcut_target=in_dir, shortcut_mime=folder, owned=True)
+        FakeDrive.add("sc_empty_dir", "SRC", mime=sc_mime, shortcut_target=empty_dir, shortcut_mime=folder, owned=True)
+        FakeDrive.add("sc_out_dir", "SRC", mime=sc_mime, shortcut_target=out_dir, shortcut_mime=folder, owned=True)
+        FakeDrive.add("sc_out_file", "SRC", mime=sc_mime, shortcut_target=out_file, shortcut_mime="application/octet-stream", owned=True)
+        FakeDrive.add("sc_ext_dir", "SRC", mime=sc_mime, shortcut_target=ext_dir, shortcut_mime=folder, owned=True)
+        FakeDrive.add("sc_ext_file", "SRC", mime=sc_mime, shortcut_target=ext_file, shortcut_mime="application/octet-stream", owned=True)
+        FakeDrive.add("sc_sd_file", "SRC", mime=sc_mime, shortcut_target=sd_file, shortcut_mime="application/octet-stream", owned=True)
+        FakeDrive.add("sc_broken", "SRC", mime=sc_mime, shortcut_target="DOES_NOT_EXIST", shortcut_mime=folder, owned=True)
+        return {
+            "in_dir": in_dir, "in_file": in_file, "empty_dir": empty_dir,
+            "out_dir": out_dir, "out_file": out_file,
+            "ext_dir": ext_dir, "ext_file": ext_file, "sd_file": sd_file,
+        }
+
+    def _dest_entries_map(self):
+        out = {}
+        def walk(fid, prefix):
+            for f in FakeDrive.store.values():
+                if fid in f["parents"] and not f["trashed"] and f["name"] != ".xfilemanager":
+                    rel = f"{prefix}/{f['name']}" if prefix else f["name"]
+                    if f["mimeType"] == "application/vnd.google-apps.folder":
+                        out[rel] = f
+                        walk(f["id"], rel)
+                    else:
+                        out[rel] = f
+        walk("DST", "")
+        return out
+
+    def test_shortcuts_default_recreates_shortcuts_without_copying_content_or_my_drive_checks(self):
+        ids = self._shortcut_tree()
+        ns, out = self._run("Plan and Start", batch_size=2)
+        job = ns["_state"].get_latest_job()
+        sc_stats = job["options"]["shortcuts"]
+        # Default mode must NEVER call is_owned_in_my_drive
+        self.assertEqual(sc_stats["my_drive_checks"], 0)
+        self.assertEqual(sc_stats["copied_content"], 0)
+        self.assertEqual(sc_stats["recreated_in_plan"], 3)
+        self.assertEqual(sc_stats["recreated_original"], 5)
+        self.assertEqual(sc_stats["manual_review"], 1)
+
+        dm = self._dest_entries_map()
+        # Only InPlanDir/in.bin was actually copied as a file
+        self.assertEqual(dm["InPlanDir/in.bin"]["mimeType"], "application/octet-stream")
+        self.assertNotIn("sc_ext_dir/ext.bin", dm)
+        self.assertNotIn("sc_out_dir/out.bin", dm)
+        # In-plan shortcuts point to the NEWLY copied file / folders (including empty folder!)
+        self.assertEqual(dm["sc_in_file"]["shortcutDetails"]["targetId"], dm["InPlanDir/in.bin"]["id"])
+        self.assertNotEqual(dm["sc_in_file"]["shortcutDetails"]["targetId"], ids["in_file"])
+        self.assertEqual(dm["sc_in_dir"]["shortcutDetails"]["targetId"], dm["InPlanDir"]["id"])
+        self.assertEqual(dm["sc_empty_dir"]["shortcutDetails"]["targetId"], dm["EmptyInPlan"]["id"])
+        # Out-of-plan & external shortcuts point to ORIGINAL targets
+        self.assertEqual(dm["sc_out_dir"]["shortcutDetails"]["targetId"], ids["out_dir"])
+        self.assertEqual(dm["sc_out_file"]["shortcutDetails"]["targetId"], ids["out_file"])
+        self.assertEqual(dm["sc_ext_dir"]["shortcutDetails"]["targetId"], ids["ext_dir"])
+        self.assertEqual(dm["sc_ext_file"]["shortcutDetails"]["targetId"], ids["ext_file"])
+        self.assertEqual(dm["sc_sd_file"]["shortcutDetails"]["targetId"], ids["sd_file"])
+        # Resume does not duplicate any shortcut
+        ns2, _ = self._run("Resume Job", source="", destination="DST")
+        self.assertEqual(ns2["_state"].get_latest_job()["id"], job["id"])
+
+    def test_shortcuts_copy_external_folder_content_but_keep_mydrive_as_shortcuts(self):
+        ids = self._shortcut_tree()
+        ns, out = self._run("Plan and Start", batch_size=20, extra={
+            'Shortcut_Handling = "Recreate shortcut (original)"': 'Shortcut_Handling = "Copy folder shortcut content"',
+        })
+        sc_stats = ns["_state"].get_latest_job()["options"]["shortcuts"]
+        self.assertGreater(sc_stats["my_drive_checks"], 0)
+        dm = self._dest_entries_map()
+        # External folder shortcut had its CONTENT copied
+        self.assertIn("sc_ext_dir/ext.bin", dm)
+        # My Drive folder shortcuts stayed shortcuts (in-plan -> new copy, out-of-plan -> original)
+        self.assertEqual(dm["sc_in_dir"]["mimeType"], "application/vnd.google-apps.shortcut")
+        self.assertEqual(dm["sc_in_dir"]["shortcutDetails"]["targetId"], dm["InPlanDir"]["id"])
+        self.assertEqual(dm["sc_out_dir"]["mimeType"], "application/vnd.google-apps.shortcut")
+        self.assertEqual(dm["sc_out_dir"]["shortcutDetails"]["targetId"], ids["out_dir"])
+        # File shortcuts stayed shortcuts
+        self.assertEqual(dm["sc_ext_file"]["mimeType"], "application/vnd.google-apps.shortcut")
+        self.assertEqual(dm["sc_sd_file"]["shortcutDetails"]["targetId"], ids["sd_file"])
+
+    def test_shortcuts_mydrive_skip_outside_plan_and_manual_review_legacy(self):
+        ids = self._shortcut_tree()
+        ns, _ = self._run("Plan and Start", batch_size=20, extra={
+            'MyDrive_Shortcut_Handling = "Recreate shortcut (in-plan -> new, else original)"': 'MyDrive_Shortcut_Handling = "Recreate shortcut (in-plan -> new, else skip)"',
+        })
+        dm = self._dest_entries_map()
+        self.assertIn("sc_in_file", dm)
+        self.assertNotIn("sc_out_dir", dm)
+        self.assertNotIn("sc_out_file", dm)
+        # External & Shared Drive shortcuts are NOT in My Drive so they remain recreated as original
+        self.assertEqual(dm["sc_ext_dir"]["shortcutDetails"]["targetId"], ids["ext_dir"])
+        self.assertEqual(dm["sc_sd_file"]["shortcutDetails"]["targetId"], ids["sd_file"])
+
+        # Legacy manual review mode flags all shortcuts
+        FakeDrive.reset()
+        self._shortcut_tree()
+        ns_leg, _ = self._run("Plan", extra={
+            'Job_Source = "Loaded job"': 'Job_Source = "New job"',
+            'Shortcut_Handling = "Recreate shortcut (original)"': 'Shortcut_Handling = "Manual review (skip & flag)"',
+        })
+        leg_job = ns_leg["_state"].get_latest_job()
+        leg_bids = {b["id"] for b in ns_leg["_state"].list_batches(job_id=leg_job["id"])}
+        mr = [it for it in ns_leg["_state"].data["items"] if it["batch_id"] in leg_bids and it["status"] == "MANUAL_REVIEW"]
+        self.assertEqual(len(mr), 9)
+        self.assertEqual(leg_job["options"]["shortcuts"]["my_drive_checks"], 0)
+
+    def test_shortcuts_cycle_protection_when_copying_content(self):
+        folder = "application/vnd.google-apps.folder"
+        sc_mime = "application/vnd.google-apps.shortcut"
+        FakeDrive.add("SRC", None, mime=folder, fid="SRC", owned=False)
+        FakeDrive.add("DST", None, mime=folder, fid="DST", owned=False)
+        sub = FakeDrive.add("Sub", "SRC", mime=folder, owned=False)
+        FakeDrive.add("a.bin", sub, size=10, md5="a", owned=False)
+        FakeDrive.add("loop_back", sub, mime=sc_mime, shortcut_target="SRC", shortcut_mime=folder, owned=False)
+        ns, _ = self._run("Plan and Start", extra={
+            'Shortcut_Handling = "Recreate shortcut (original)"': 'Shortcut_Handling = "Copy folder and file shortcut content"',
+            'MyDrive_Shortcut_Handling = "Recreate shortcut (in-plan -> new, else original)"': 'MyDrive_Shortcut_Handling = "Copy content"',
+        })
+        self.assertEqual(self._dest_files(), ["Sub/a.bin"])
+        self.assertEqual(ns["_state"].get_latest_job()["options"]["shortcuts"]["my_drive_checks"], 0)
+
+    def test_filters_owned_shared_by_shared_to_type_and_shared_drive_kept(self):
+        folder = "application/vnd.google-apps.folder"
+        FakeDrive.add("SRC", None, mime=folder, fid="SRC")
+        FakeDrive.add("DST", None, mime=folder, fid="DST")
+        FakeDrive.add("alice_vid.mp4", "SRC", mime="video/mp4", size=100, md5="1",
+                      owned=False, owners=[{"emailAddress": "Alice@Example.com"}],
+                      sharing_user={"emailAddress": "Bob@Example.com"},
+                      permissions=[{"type": "user", "role": "reader", "emailAddress": "team@example.com"}])
+        FakeDrive.add("alice_pdf.pdf", "SRC", mime="application/pdf", size=50, md5="2",
+                      owned=False, owners=[{"emailAddress": "alice@example.com"}],
+                      sharing_user={"emailAddress": "bob@example.com"},
+                      permissions=[{"type": "user", "role": "reader", "emailAddress": "team@example.com"}])
+        FakeDrive.add("carol_vid.mp4", "SRC", mime="video/mp4", size=80, md5="3",
+                      owned=False, owners=[{"emailAddress": "carol@example.com"}],
+                      sharing_user={"emailAddress": "bob@example.com"},
+                      permissions=[{"type": "user", "role": "reader", "emailAddress": "team@example.com"}])
+        FakeDrive.add("sd_vid.mp4", "SRC", mime="video/mp4", size=60, md5="4",
+                      drive_id="TEAMDRIVE1",
+                      sharing_user={"emailAddress": "bob@example.com"},
+                      permissions=[{"type": "user", "role": "reader", "emailAddress": "team@example.com"}])
+        ns, out = self._run("Plan and Start", extra={
+            'Owned_By = ""': 'Owned_By = " alice@example.com , , me "',
+            'Shared_By = ""': 'Shared_By = " bob@example.com "',
+            'Shared_To = ""': 'Shared_To = " TEAM@example.com "',
+            'File_Type = "All"': 'File_Type = "Video"',
+        })
+        # Owned_By keeps Shared Drive items (driveId set) + matches Alice; File_Type filters to Video
+        self.assertEqual(self._dest_files(), ["alice_vid.mp4", "sd_vid.mp4"])
+        self.assertIn("[Transfer Report] Filters:", out)
+        self.assertIn("Filtered out", out)
+
+    def test_swm_top_level_filters_do_not_restrict_deeper_levels(self):
+        folder = "application/vnd.google-apps.folder"
+        FakeDrive.add("DST", None, mime=folder, fid="DST")
+        alice_dir = FakeDrive.add("AliceShared", "ALICE_ROOT", mime=folder, owned=False, shared=True,
+                                  sharing_user={"emailAddress": "alice@example.com"})
+        # File inside Alice's folder was uploaded/shared by Carol — MUST still be copied!
+        FakeDrive.add("carol_inside.mp4", alice_dir, mime="video/mp4", size=50, md5="c1",
+                      owned=False, sharing_user={"emailAddress": "carol@example.com"})
+        bob_dir = FakeDrive.add("BobShared", "BOB_ROOT", mime=folder, owned=False, shared=True,
+                                sharing_user={"emailAddress": "bob@example.com"})
+        FakeDrive.add("bob_file.bin", bob_dir, size=50, md5="b1", owned=False)
+        FakeDrive.add("alice_loose.pdf", "ALICE_ROOT", mime="application/pdf", size=30, md5="a1",
+                      owned=False, shared=True, sharing_user={"emailAddress": "alice@example.com"})
+        ns, out = self._swm("Shared with me: folders and files", extra={
+            'SWM_Shared_By = ""': 'SWM_Shared_By = " alice@example.com "',
+            'SWM_Type = "All"': 'SWM_Type = "Folders"',
+        })
+        self.assertEqual(self._dest_files(), ["AliceShared/carol_inside.mp4"])
+        self.assertIn("SWM filters", out)
+
+    def test_legacy_schema3_owner_filter_loads_and_warns_cleanly(self):
+        self._mixed_owner_tree()
+        ns, _ = self._run("Plan", extra={'Owned_By = ""': 'Owned_By = "me"'})
+        job = ns["_state"].get_latest_job()
+        # Rewrite state JSON as legacy schema 3 without owned_by key
+        raw = json.loads(Path(self.state_path).read_text(encoding="utf-8"))
+        raw["schema_version"] = 3
+        raw["jobs"][0]["options"].pop("owned_by", None)
+        raw["jobs"][0]["options"]["owner_filter"] = "Owned by me"
+        Path(self.state_path).write_text(json.dumps(raw), encoding="utf-8")
+        # Clear remote state so local legacy schema 3 file is loaded
+        FakeDrive.store = {k: v for k, v in FakeDrive.store.items() if v["name"] != ".xfilemanager" and not v["name"].startswith(("job_state_", "transfer_report_"))}
+        ns2, out2 = self._run("Resume Job", source="", destination="DST")
+        self.assertIn("keeps Owned_By 'me' (form: 'all')", out2)
+        self.assertEqual(ns2["_state"].loaded_schema_version, 3)
 
 
 if __name__ == "__main__":

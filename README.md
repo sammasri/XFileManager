@@ -29,7 +29,10 @@ Google Drive, Shared Drive, and `rclone` file management and batch migration too
 | Row | Fields | On a loaded job |
 | --- | --- | --- |
 | Operation | `Operation` | |
-| Job | `Job_Source` (`Loaded job` default, `New job`), `Source`, `Destination`, `Transfer_Method`, `Owner_Filter` (`All owners` default, `Owned by me`), `State_JSON` | Source, Destination, Transfer_Method and Owner_Filter define the job and are never changed; a differing `Transfer_Method` or `Owner_Filter` is reported as `[Job] Job N keeps ...`. Destination (or `State_JSON`) is used to find the saved job. |
+| Job | `Job_Source` (`Loaded job` default, `New job`), `Source`, `Destination`, `Transfer_Method`, `State_JSON` | Source, Destination, Transfer_Method, filters and shortcut options define the job and are never changed; differing values are reported as `[Job] Job N keeps ...`. Destination (or `State_JSON`) is used to find the saved job. |
+| Shared with me (top-level only) | `SWM_Owned_By`, `SWM_Shared_By`, `SWM_Shared_To`, `SWM_Type` (`All`, `Folders`, `Video`, …) | Filters only items listed directly in *Shared with me* (never files inside shared folders). Intersects with the `Source` scope. |
+| Filters (all crawled levels) | `Owned_By` (replaces `Owner_Filter`), `Shared_By`, `Shared_To`, `File_Type` (`All`, `Video`, …) | Comma-separated emails (spaces/empty entries ignored; blank = all; `me` = account email / `ownedByMe`). Shared Drive items have no owner so `Owned_By` keeps them and `Shared_By` won't match them. Folders are always walked. |
+| Shortcuts | `Shortcut_Handling` (default `Recreate shortcut (original)`), `MyDrive_Shortcut_Handling` (default `Recreate shortcut (in-plan -> new, else original)`), `Point_In_Plan_To_New_Copy` (`True` default) | Shortcuts are **not** copied as content by default; they are recreated pointing to the original target (or to the newly copied target when inside the transfer plan and `Point_In_Plan_To_New_Copy` is on). Content copying is strictly opt-in. `is_owned_in_my_drive` is evaluated lazily only when the two dropdowns pick different actions. |
 | Settings source | `Config_Source` (`Job file` default, `Settings below`) | `Job file` runs with the job's saved settings and lists the form values it did not apply. `Settings below` applies the settings row, saves it to the job, lists each change (`old -> new`) and re-splits pending batches. |
 | Settings | `Copy_Method`, `Verify_Mode`, `Auto_Split`, `Batch_Size`, `Batch_Size_Limit`, `Copy_Workers`, `Preserve_Sharing`, `Notify_Shared_Users`, `Strict_Post_Batch` | Used only with `Settings below`. A new job always uses them. `Verify_Mode = auto` keeps the job's mode. |
 | Run options | `Use_Folder_List_Audit`, `Dry_Run`, `Credentials_File` | Apply to the current run. |
@@ -46,7 +49,7 @@ With `Loaded job`, `Plan` and `Plan and Start` continue the job saved for the De
 - The Destination folder is never crawled, even when it sits inside a shared folder.
 - Needs `Copy_Method = Drive API (Default)`; the mounted drive used by rsync does not show Shared with me.
 - The job details show a `Shared with me` row: folders and files copied as top-level items, items left out because they sit inside another shared folder, and renamed items.
-- Combine with `Owner_Filter = Owned by me` to copy only your own files out of folders others shared with you.
+- Combine with `Owned_By = me` to copy only your own files out of folders others shared with you.
 
 ## Transfer report PDF (Cell 2)
 | Field | Values |
@@ -64,12 +67,13 @@ With `Loaded job`, `Plan` and `Plan and Start` continue the job saved for the De
 - More than 100 files with issues: the cell shows a warning with `List all`, `List first 100` and `Cancel` before creating the PDF.
 - Installs `reportlab`, `arabic-reshaper` and `python-bidi` on first use. Arabic uses Noto Sans Arabic (installs `fonts-noto-core` in Colab when missing) and falls back to DejaVu Sans.
 
-## Owner filter
-`Owner_Filter = Owned by me` plans only the files the signed-in account owns (Drive `ownedByMe`):
-
-- Folders are always crawled, so files you own inside folders owned by someone else (for example a folder from *Shared with me*) are found and copied with their folder path. Destination folders are created only where a copied file needs them.
-- Files, Google Docs and shortcuts owned by others are left out of the job. Their count and size are saved in the job and shown as `Not owned by me` in the job details.
-- Shared drive items have no owner and are always kept; local sources are not filtered.
+## Filters and shortcuts
+- **`Owned_By` (replaces `Owner_Filter`)**: comma-separated emails (`me` matches your signed-in account / `ownedByMe`; blank = everyone). Extra spaces and empty items are ignored. Setting `Owned_By = me` (with no other filters) plans only files you own; skipped count and size show as `Not owned by me` in the job details.
+- **`Shared_By` / `Shared_To`**: comma-separated emails (`Shared_By` checks Drive's `sharingUser`, typically empty on My Drive items; `Shared_To` checks direct user/group/domain/`anyone` permissions without expanding groups).
+- **`File_Type`**: filters non-folder items (`Video`, `Images`, `Audio`, `Documents`, `Spreadsheets`, `Presentations`, `Archives`, `Google files`, `Other`).
+- **Shared Drives & folders**: folders are always walked so matching files inside non-matching folders are still found; destination folders are created only where a kept file or recreated shortcut needs them. Shared Drive items have no owner and are always kept by `Owned_By`; local sources ignore ownership/sharing filters (`File_Type` still applies).
+- **Top-level `Shared with me` filters (`SWM_*`)**: filter only items listed directly in *Shared with me* before nesting/deduplication; they never filter deeper levels inside shared folders.
+- **Shortcuts**: by default, shortcuts are **recreated as Drive shortcuts** pointing to the original target (or to the newly copied target when it is inside the transfer plan and `Point_In_Plan_To_New_Copy = True`). Copying target content is strictly opt-in via `Shortcut_Handling` / `MyDrive_Shortcut_Handling`. Recreated in-plan shortcuts are created in the grouped post-copy pass (after cross-batch targets and empty target folders exist). Legacy `Manual review (skip & flag)` flags shortcuts as `MANUAL_REVIEW`. Broken or inaccessible targets always go to `MANUAL_REVIEW`.
 
 ## Job state in the destination
 Colab runtimes lose local files, so Cell 1 also keeps the job state inside the destination folder:
@@ -113,8 +117,8 @@ Shown after every run (`Final Transfer Report` once the job is complete), writte
 - Sharing results and the first errors with their reason.
 
 ## State file versions
-- Schema 3 (current): schema 2 plus a per-item transfer origin column, job `uid`, `run_log`, `totals` and `saved_at`.
-- Schema 2 (previous release) is read and upgraded on the next save. Schema 1 files are no longer read; export them again with the CLI (`export-json` writes schema 3).
+- Schema 4 (current): schema 3 plus optional per-item shortcut fields (`shortcut_target_id`, `shortcut_target_mime`, `shortcut_policy`) emitted only on shortcut rows.
+- Schema 3 and 2 (previous releases) are read and upgraded on the next save. Schema 1 files are no longer read; export them again with the CLI (`export-json` writes schema 3).
 
 ## Quick CLI Examples
 ```bash
