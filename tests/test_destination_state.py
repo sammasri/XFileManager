@@ -182,6 +182,7 @@ class DestinationStateTests(unittest.TestCase):
             self.cell1.replace('Operation = "Status"', f'Operation = "{operation}"')
             .replace('Source = ""', f'Source = {json.dumps(source)}')
             .replace('Destination = ""', f'Destination = {json.dumps(destination)}')
+            .replace('Transfer_Method = "SourceDir -> Dest/"', 'Transfer_Method = "SourceDir Content -> Dest/"')
             .replace("Batch_Size = 100", f"Batch_Size = {batch_size}")
             .replace("Copy_Workers = 20", f"Copy_Workers = {workers}")
             .replace("Max_Batches = 0", f"Max_Batches = {max_batches}")
@@ -366,6 +367,7 @@ class DestinationStateTests(unittest.TestCase):
             "Preserve_Sharing", "Notify_Shared_Users", "Strict_Post_Batch",
             "#@markdown ### Run options", "Use_Folder_List_Audit", "Dry_Run", "Credentials_File",
         ])
+        self.assertIn('Transfer_Method = "SourceDir -> Dest/" #@param ["SourceDir -> Dest/", "SourceDir Content -> Dest/"]', self.cell1)
         self.assertIn('Job_Source = "Loaded job" #@param ["Loaded job", "New job"]', self.cell1)
         self.assertIn('Config_Source = "Job file" #@param ["Job file", "Settings below"]', self.cell1)
         self.assertNotIn("Override_Job_Settings", self.cell1)

@@ -1203,6 +1203,7 @@ class _DriveAPIClient:
 '''
         c1_ps = (
             cell1_src.replace('Operation = "Status"', 'Operation = "Plan and Start"')
+            .replace('Transfer_Method = "SourceDir -> Dest/"', 'Transfer_Method = "SourceDir Content -> Dest/"')
             .replace("Batch_Size = 100", "Batch_Size = 1")
             .replace('Source = ""', 'Source = "src_ps"')
             .replace('Destination = ""', 'Destination = "dst_ps"')
