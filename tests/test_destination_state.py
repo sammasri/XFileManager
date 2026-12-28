@@ -361,7 +361,7 @@ class DestinationStateTests(unittest.TestCase):
             "Operation", "#@markdown ### Job", "Job_Source", "Transfer_Method", "State_JSON", "Source", "Destination",
             "#@markdown ### Shared with me (top-level only)", "SWM_Owned_By", "SWM_Shared_By", "SWM_Shared_To", "SWM_Type",
             "#@markdown ### Filters (all crawled levels)", "Owned_By", "Shared_By", "Shared_To", "File_Type",
-            "#@markdown ### Shortcuts", "Shortcut_Handling", "MyDrive_Shortcut_Handling", "Point_In_Plan_To_New_Copy",
+            "#@markdown ### Shortcuts", "Others_Files_Shortcuts_Handling", "MyDrive_Shortcut_Handling", "Point_In_Plan_To_New_Copy",
             "#@markdown ### Settings source", "Config_Source",
             "#@markdown ### Settings", "Copy_Method", "Verify_Mode", "Auto_Split", "Batch_Size", "Batch_Size_Limit", "Copy_Workers",
             "Preserve_Sharing", "Notify_Shared_Users", "Strict_Post_Batch",
@@ -805,7 +805,7 @@ class DestinationStateTests(unittest.TestCase):
     def test_shortcuts_copy_external_folder_content_but_keep_mydrive_as_shortcuts(self):
         ids = self._shortcut_tree()
         ns, out = self._run("Plan and Start", batch_size=20, extra={
-            'Shortcut_Handling = "Recreate shortcut (original)"': 'Shortcut_Handling = "Copy folder shortcut content"',
+            'Others_Files_Shortcuts_Handling = "Recreate shortcut (original)"': 'Others_Files_Shortcuts_Handling = "Copy folder shortcut content"',
         })
         sc_stats = ns["_state"].get_latest_job()["options"]["shortcuts"]
         self.assertGreater(sc_stats["my_drive_checks"], 0)
@@ -839,7 +839,7 @@ class DestinationStateTests(unittest.TestCase):
         self._shortcut_tree()
         ns_leg, _ = self._run("Plan", extra={
             'Job_Source = "Loaded job"': 'Job_Source = "New job"',
-            'Shortcut_Handling = "Recreate shortcut (original)"': 'Shortcut_Handling = "Manual review (skip & flag)"',
+            'Others_Files_Shortcuts_Handling = "Recreate shortcut (original)"': 'Others_Files_Shortcuts_Handling = "Manual review (skip & flag)"',
         })
         leg_job = ns_leg["_state"].get_latest_job()
         leg_bids = {b["id"] for b in ns_leg["_state"].list_batches(job_id=leg_job["id"])}
@@ -856,7 +856,7 @@ class DestinationStateTests(unittest.TestCase):
         FakeDrive.add("a.bin", sub, size=10, md5="a", owned=False)
         FakeDrive.add("loop_back", sub, mime=sc_mime, shortcut_target="SRC", shortcut_mime=folder, owned=False)
         ns, _ = self._run("Plan and Start", extra={
-            'Shortcut_Handling = "Recreate shortcut (original)"': 'Shortcut_Handling = "Copy folder and file shortcut content"',
+            'Others_Files_Shortcuts_Handling = "Recreate shortcut (original)"': 'Others_Files_Shortcuts_Handling = "Copy folder and file shortcut content"',
             'MyDrive_Shortcut_Handling = "Recreate shortcut (in-plan -> new, else original)"': 'MyDrive_Shortcut_Handling = "Copy content"',
         })
         self.assertEqual(self._dest_files(), ["Sub/a.bin"])

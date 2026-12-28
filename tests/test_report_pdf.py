@@ -89,7 +89,30 @@ class ReportPdfTests(unittest.TestCase):
         src = _pdf_cell_defs()
         self.assertIn('Report_From = "Loaded job" #@param ["Loaded job", "Destination folder", "Report file"]', src)
         self.assertIn('Language = "Arabic" #@param ["Arabic", "English"]', src)
+        self.assertIn('Save_To_Destination = True #@param {type:"boolean"}', src)
         self.assertNotIn("Output_PDF", src)
+
+    def test_save_pdf_to_destination_drive_and_mounted_path(self):
+        # 1) Drive folder destination (reuses _DestStateStore/.xfilemanager)
+        self._source_tree(2)
+        ns, _ = self._run("Plan and Start", batch_size=100)
+        ns, _ = self._pdf(ns)
+        out_path, log = self._call(ns, "Loaded job", "Arabic", save_to_destination=True)
+        self.assertIn("[PDF] Saved copy to destination: DST/.xfilemanager/", log)
+        hidden = [f for f in tds.FakeDrive.store.values() if f["name"] == ".xfilemanager" and "DST" in f["parents"]][0]
+        pdf_name = os.path.basename(out_path)
+        uploaded = [f for f in tds.FakeDrive.store.values() if hidden["id"] in f["parents"] and f["name"] == pdf_name]
+        self.assertEqual(len(uploaded), 1)
+        self.assertEqual(uploaded[0]["mimeType"], "application/pdf")
+        self.assertEqual(uploaded[0]["data"], b"%PDF-fake")
+
+        # 2) Mounted / local directory destination
+        mount_dst = os.path.join(self.tmp.name, "mounted_dst")
+        os.makedirs(mount_dst, exist_ok=True)
+        out2, log2 = self._call(ns, "Loaded job", "English", destination=mount_dst, save_to_destination=True)
+        dst_pdf = os.path.join(mount_dst, ".xfilemanager", os.path.basename(out2))
+        self.assertTrue(os.path.isfile(dst_pdf))
+        self.assertIn("[PDF] Saved copy to destination:", log2)
 
     def test_loaded_job_builds_from_current_state(self):
         self._source_tree(3)
