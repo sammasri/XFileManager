@@ -358,7 +358,7 @@ class DestinationStateTests(unittest.TestCase):
         lines = [ln for ln in self.cell1.splitlines() if "#@param" in ln or ln.startswith("#@markdown ###")]
         names = [ln.split(" =")[0] if "#@param" in ln else ln for ln in lines]
         self.assertEqual(names, [
-            "Operation", "#@markdown ### Job", "Job_Source", "Source", "Destination", "Transfer_Method", "State_JSON",
+            "Operation", "#@markdown ### Job", "Job_Source", "Transfer_Method", "State_JSON", "Source", "Destination",
             "#@markdown ### Shared with me (top-level only)", "SWM_Owned_By", "SWM_Shared_By", "SWM_Shared_To", "SWM_Type",
             "#@markdown ### Filters (all crawled levels)", "Owned_By", "Shared_By", "Shared_To", "File_Type",
             "#@markdown ### Shortcuts", "Shortcut_Handling", "MyDrive_Shortcut_Handling", "Point_In_Plan_To_New_Copy",
@@ -886,7 +886,7 @@ class DestinationStateTests(unittest.TestCase):
             'Owned_By = ""': 'Owned_By = " alice@example.com , , me "',
             'Shared_By = ""': 'Shared_By = " bob@example.com "',
             'Shared_To = ""': 'Shared_To = " TEAM@example.com "',
-            'File_Type = "All"': 'File_Type = "Video"',
+            '\nFile_Type = ""': '\nFile_Type = "Video"',
         })
         # Owned_By keeps Shared Drive items (driveId set) + matches Alice; File_Type filters to Video
         self.assertEqual(self._dest_files(), ["alice_vid.mp4", "sd_vid.mp4"])
@@ -908,7 +908,7 @@ class DestinationStateTests(unittest.TestCase):
                       owned=False, shared=True, sharing_user={"emailAddress": "alice@example.com"})
         ns, out = self._swm("Shared with me: folders and files", extra={
             'SWM_Shared_By = ""': 'SWM_Shared_By = " alice@example.com "',
-            'SWM_Type = "All"': 'SWM_Type = "Folders"',
+            '\nSWM_Type = ""': '\nSWM_Type = "Folders"',
         })
         self.assertEqual(self._dest_files(), ["AliceShared/carol_inside.mp4"])
         self.assertIn("SWM filters", out)
@@ -1019,6 +1019,84 @@ class DestinationStateTests(unittest.TestCase):
                 'Job_Source = "Loaded job"': 'Job_Source = "New job"',
                 'Copy_Method = "Drive API (Default)"': 'Copy_Method = "rsync + Drive API (Docs & Sharing at End)"',
             })
+
+    def test_inline_filters_exclusions_chained_swm_and_precedence(self):
+        ns, _ = self._run("Status")
+        bundle = ns["_parse_source_bundle"]
+
+        # Chained SWM expression with include/exclude filters and trailing item list
+        b = bundle("swm:d:sharedby<a@x.com, b@x.com>:-to<c@x.com><Dir1, Dir2>")
+        self.assertEqual(b["swm_scope"], "folders")
+        self.assertEqual(b["swm_names"], ["Dir1", "Dir2"])
+        self.assertEqual(b["swm_filters"], {"shared_by": "a@x.com, b@x.com", "shared_to": "-c@x.com"})
+
+        # General inline filters + precedence (later inline overrides earlier inline on same field)
+        b2 = bundle("Path1, types<mp4, photos, pdf, folder, gdoc, gsheet>, sharedby<old@x.com>, sharedby<new@x.com>, Path2")
+        self.assertEqual([e["value"] for e in b2["entries"]], ["Path1", "Path2"])
+        self.assertEqual(b2["filters"]["file_type"], "mp4, photos, pdf, folder, gdoc, gsheet")
+        self.assertEqual(b2["filters"]["shared_by"], "new@x.com")
+        self.assertTrue(any("overridden" in n for n in b2["notes"]))
+
+        # SWM exclusion shorthand + -sharedby negation
+        b3 = bundle("swm:d, swm:-sharedby<bob@x.com>, swm-<SkipMe>")
+        self.assertEqual(b3["swm_scope"], "folders")
+        self.assertEqual(b3["swm_filters"], {"shared_by": "-bob@x.com"})
+        self.assertEqual(b3["swm_exclude_names"], ["SkipMe"])
+
+        # End-to-end: extended types (mp4, photos, gdoc, -mov), exclusions, mismatch disregard, and param precedence
+        folder = "application/vnd.google-apps.folder"
+        FakeDrive.add("DST", None, mime=folder, fid="DST")
+        src = FakeDrive.add("SRC", "MYDRIVE", mime=folder, fid="SRC")
+        FakeDrive.add("clip.mp4", src, mime="video/mp4", size=10, md5="1")
+        FakeDrive.add("raw.mov", src, mime="video/quicktime", size=10, md5="2")
+        FakeDrive.add("pic.png", src, mime="image/png", size=10, md5="3")
+        FakeDrive.add("note", src, mime="application/vnd.google-apps.document", size=10, md5=None)
+        FakeDrive.add("sheet", src, mime="application/vnd.google-apps.spreadsheet", size=10, md5=None)
+        FakeDrive.add("deck", src, mime="application/vnd.google-apps.presentation", size=10, md5=None)
+        FakeDrive.add("doc.pdf", src, mime="application/pdf", size=10, md5="4")
+
+        self._run("Plan and Start", source="SRC, types<video, photos, gdoc, -mov>")
+        self.assertEqual(self._dest_files(), ["clip.mp4", "note", "pic.png"])
+
+        # Param override: inline says swm:sharedby<bob@x.com>, form param says alice@x.com -> param wins!
+        FakeDrive.reset()
+        FakeDrive.add("DST", None, mime=folder, fid="DST")
+        ad = FakeDrive.add("AliceDir", "ALICE_ROOT", mime=folder, owned=False, shared=True,
+                           sharing_user={"emailAddress": "alice@x.com"},
+                           permissions=[{"type": "user", "role": "reader", "emailAddress": "ok@x.com"}])
+        FakeDrive.add("a.bin", ad, size=10, md5="a")
+        bd = FakeDrive.add("BobDir", "BOB_ROOT", mime=folder, owned=False, shared=True,
+                           sharing_user={"emailAddress": "bob@x.com"},
+                           permissions=[{"type": "user", "role": "reader", "emailAddress": "blocked@x.com"}])
+        FakeDrive.add("b.bin", bd, size=10, md5="b")
+        cd = FakeDrive.add("SkipDir", "ALICE_ROOT", mime=folder, owned=False, shared=True,
+                           sharing_user={"emailAddress": "alice@x.com"})
+        FakeDrive.add("s.bin", cd, size=10, md5="s")
+        # File at top-level that user mistakenly tries to exclude with swm:d, swm-<loose.pdf>
+        FakeDrive.add("loose.pdf", "ALICE_ROOT", mime="application/pdf", size=10, md5="l", owned=False, shared=True)
+
+        ns_e2e, out_e2e = self._run("Plan and Start", source="swm:d, swm:sharedby<bob@x.com>, swm-<SkipDir, loose.pdf>", extra={
+            'Job_Source = "Loaded job"': 'Job_Source = "New job"',
+            'SWM_Shared_By = ""': 'SWM_Shared_By = "alice@x.com"',
+        })
+        self.assertEqual(self._dest_files(), ["AliceDir/a.bin"])
+        self.assertIn("SWM param shared_by", out_e2e)
+        warns = ns_e2e["_state"].get_latest_job()["options"]["shared_with_me"]["warnings"]
+        self.assertTrue(any("loose.pdf" in w for w in warns))
+
+        # Chained exclusion -to<blocked@x.com> drops BobDir while keeping AliceDir
+        FakeDrive.reset()
+        FakeDrive.add("DST", None, mime=folder, fid="DST")
+        ad2 = FakeDrive.add("AliceDir", "ALICE_ROOT", mime=folder, owned=False, shared=True,
+                            permissions=[{"type": "user", "role": "reader", "emailAddress": "ok@x.com"}])
+        FakeDrive.add("a.bin", ad2, size=10, md5="a")
+        bd2 = FakeDrive.add("BobDir", "BOB_ROOT", mime=folder, owned=False, shared=True,
+                            permissions=[{"type": "user", "role": "reader", "emailAddress": "blocked@x.com"}])
+        FakeDrive.add("b.bin", bd2, size=10, md5="b")
+        self._run("Plan and Start", source="swm:d:-to<blocked@x.com>", extra={
+            'Job_Source = "Loaded job"': 'Job_Source = "New job"',
+        })
+        self.assertEqual(self._dest_files(), ["AliceDir/a.bin"])
 
 
 if __name__ == "__main__":

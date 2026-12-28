@@ -29,9 +29,9 @@ Google Drive, Shared Drive, and `rclone` file management and batch migration too
 | Row | Fields | On a loaded job |
 | --- | --- | --- |
 | Operation | `Operation` | |
-| Job | `Job_Source` (`Loaded job` default, `New job`), `Source` (textbox), `Destination`, `Transfer_Method` (`SourceDir -> Dest/` default, `SourceDir Content -> Dest/`), `State_JSON` | `Source` accepts a comma-separated list of paths/URLs/IDs and `SWM` expressions (`swm`, `swm:d`, `swm:f`, `SWM:d<name1, name2>`, `swm:f<file1, file2>`, `swm<...>`). Filters override the input lists. Source, Destination, Transfer_Method, filters and shortcut options define the job and are never changed on a loaded job. |
-| Shared with me (top-level only) | `SWM_Owned_By`, `SWM_Shared_By`, `SWM_Shared_To`, `SWM_Type` (`All`, `Folders`, `Video`, …) | Filters only items listed directly in *Shared with me* (never files inside shared folders). Intersects with the `Source` scope. |
-| Filters (all crawled levels) | `Owned_By` (replaces `Owner_Filter`), `Shared_By`, `Shared_To`, `File_Type` (`All`, `Video`, …) | Comma-separated emails (spaces/empty entries ignored; blank = all; `me` = account email / `ownedByMe`). Shared Drive items have no owner so `Owned_By` keeps them and `Shared_By` won't match them. Folders are always walked. |
+| Job | `Job_Source`, `Transfer_Method` (`SourceDir -> Dest/` default), `State_JSON` (row 1); `Source` (row 2); `Destination` (row 3) | `Source` accepts paths/URLs/IDs, `SWM` expressions, and inline include/exclude filters (`-` prefix). Later inline filter overrides earlier on the same field; form params override inline filters. |
+| Shared with me (top-level only) | `SWM_Owned_By`, `SWM_Shared_By`, `SWM_Shared_To`, `SWM_Type` (multi-choice textbox, `-` to exclude) | Filters only items listed directly in *Shared with me* (never files inside shared folders). Overrides inline `swm:` filters on the same field. |
+| Filters (all crawled levels) | `Owned_By`, `Shared_By`, `Shared_To`, `File_Type` (multi-choice textbox, `-` to exclude) | Comma-separated values (spaces/empty entries ignored; blank = all; `me` = account email / `ownedByMe`; `-` prefix excludes). Shared Drive items have no owner so `Owned_By` keeps them and `Shared_By` won't match them. Folders are always walked. |
 | Shortcuts | `Shortcut_Handling` (default `Recreate shortcut (original)`), `MyDrive_Shortcut_Handling` (default `Recreate shortcut (in-plan -> new, else original)`), `Point_In_Plan_To_New_Copy` (`True` default) | Shortcuts are **not** copied as content by default; they are recreated pointing to the original target (or to the newly copied target when inside the transfer plan and `Point_In_Plan_To_New_Copy` is on). Content copying is strictly opt-in. `is_owned_in_my_drive` is evaluated lazily only when the two dropdowns pick different actions. |
 | Settings source | `Config_Source` (`Job file` default, `Settings below`) | `Job file` runs with the job's saved settings and lists the form values it did not apply. `Settings below` applies the settings row, saves it to the job, lists each change (`old -> new`) and re-splits pending batches. |
 | Settings | `Copy_Method`, `Verify_Mode`, `Auto_Split`, `Batch_Size`, `Batch_Size_Limit`, `Copy_Workers`, `Preserve_Sharing`, `Notify_Shared_Users`, `Strict_Post_Batch` | Used only with `Settings below`. A new job always uses them. `Verify_Mode = auto` keeps the job's mode. |
@@ -46,9 +46,12 @@ With `Loaded job`, `Plan` and `Plan and Start` continue the job saved for the De
 - `swm:d` / `SWM:d<item1, item2>` — all Shared with me folders, or only those named top-level folders
 - `swm:f` / `swm:f<file1, file2>` — all Shared with me files, or only those named top-level files
 - `swm<item1, item2>` — only those named top-level items (folders or files)
-- Combined example: `"/content/drive/MyDrive/A, B", Path2, SWM:d<item1, item2>`
+- **Exclude items:** `swm-<item1, item2>` or `swm:d:-<item1>` (exclusions matching the wrong kind for the active scope, e.g. excluding a file under `swm:d`, are disregarded with a `SWM note`).
+- **Inline filters (prefix `-` to exclude):**
+  - General: `types<video, mp4, photos, pdf, gdoc, gsheet, gslides, folder, -mov>`, `owner<...>`/`ownedby<...>`, `sharedby<...>`, `to<...>`/`sharedto<...>`
+  - SWM (standalone or chained): `swm:d:sharedby<a@x.com, b@x.com>:-to<c@x.com><Dir1, Dir2>`, `swm:types<folder, pdf>`, `swm:-sharedby<bob@x.com>`
+- **Precedence:** later inline filter overrides earlier inline filter on the same field; form params override inline filters on the same field.
 - Legacy labels (`Shared with me: folders` / `files` / `folders and files`) and the `drive.google.com/drive/shared-with-me` URL still work.
-- **Filters override/narrow the input lists** (e.g. `SWM_Shared_By` or `SWM_Type` drops non-matching items even when listed in `Source`).
 
 Items are copied straight from Shared with me; no shortcut in My Drive is needed.
 
