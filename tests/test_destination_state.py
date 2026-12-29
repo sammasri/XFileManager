@@ -365,7 +365,8 @@ class DestinationStateTests(unittest.TestCase):
             "#@markdown ### Settings source", "Config_Source",
             "#@markdown ### Settings", "Copy_Method", "Verify_Mode", "Auto_Split", "Batch_Size", "Batch_Size_Limit", "Copy_Workers",
             "Preserve_Sharing", "Notify_Shared_Users", "Strict_Post_Batch",
-            "#@markdown ### Resync & Conflicts", "Resync_Both_Modified", "Resync_Dest_Only_Modified", "Resync_Moved_Files",
+            "#@markdown ### Resync & Conflicts", "Resync_Both_Modified", "Resync_Dest_Only_Modified",
+            "Resync_Source_Moved_Files", "Resync_Dest_Moved_Files", "Save_Changes_PDF",
             "#@markdown ### Run options", "Use_Folder_List_Audit", "Dry_Run", "Credentials_File",
         ])
         self.assertIn('"Analyze Changes", "Analyze and Resync", "Resync Changes"', self.cell1)

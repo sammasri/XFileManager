@@ -17,15 +17,18 @@ from migration.sync_engine import (
     BaselineState,
     BothModifiedPolicy,
     DeletePolicy,
+    DestMovedPolicy,
     DestOnlyModifiedPolicy,
     EditClassification,
     FileRecord,
     InitialCollisionPolicy,
     LinkPolicy,
+    MoveDirection,
     MovePolicy,
     OriginOnlyModifiedPolicy,
     SamePathCompareMode,
     SideManifest,
+    SourceMovedPolicy,
     SyncConfig,
     SyncEngine,
     SyncMode,
@@ -590,6 +593,82 @@ class TestPureCoreCyclesCollisionsAndSafety(unittest.TestCase):
         # a.txt keeps old H0 because its copy failed; b.txt advances to H2!
         self.assertEqual(new_base.entries["a.txt"].checksum, "H0")
         self.assertEqual(new_base.entries["b.txt"].checksum, "H2")
+
+    def test_direction_aware_source_moved_dest_moved_and_action_overrides(self) -> None:
+        baseline = BaselineState(
+            entries={
+                "src_orig/a.mp4": BaselineEntry("src_orig/a.mp4", size=500, checksum="H_SRC_MOV", file_id_a="sa", file_id_b="da"),
+                "dst_orig/b.mp4": BaselineEntry("dst_orig/b.mp4", size=600, checksum="H_DST_MOV", file_id_a="sb", file_id_b="db"),
+                "conf.txt": BaselineEntry("conf.txt", size=100, checksum="H_C0"),
+            }
+        )
+        ma = SideManifest(
+            side="A",
+            files=[
+                # Moved on Source: src_orig/a.mp4 -> src_new/a_renamed.mp4
+                FileRecord("src_new/a_renamed.mp4", size=500, checksum="H_SRC_MOV", file_id="sa"),
+                # Kept on Source: dst_orig/b.mp4
+                FileRecord("dst_orig/b.mp4", size=600, checksum="H_DST_MOV", file_id="sb"),
+                # Conflict
+                FileRecord("conf.txt", size=110, checksum="H_CA"),
+            ],
+        )
+        mb = SideManifest(
+            side="B",
+            files=[
+                # Still at old path on Dest
+                FileRecord("src_orig/a.mp4", size=500, checksum="H_SRC_MOV", file_id="da"),
+                # Moved on Dest: dst_orig/b.mp4 -> dst_reorg/b.mp4
+                FileRecord("dst_reorg/b.mp4", size=600, checksum="H_DST_MOV", file_id="db"),
+                # Conflict
+                FileRecord("conf.txt", size=120, checksum="H_CB"),
+            ],
+        )
+
+        # 1. Default Cell 1 style: source_moved=MOVE_ON_TARGET, dest_moved=REPORT_AND_DO_NOTHING
+        cfg1 = SyncConfig(
+            mode=SyncMode.TRANSFER,
+            source_moved_policy=SourceMovedPolicy.MOVE_ON_TARGET,
+            dest_moved_policy=DestMovedPolicy.REPORT_AND_DO_NOTHING,
+            both_modified_policy=BothModifiedPolicy.KEEP_DEST_ONLY,
+        )
+        _, p1 = SyncEngine().plan(ma, mb, cfg1, baseline)
+        by_dir = {m.direction: m for m in p1.analysis.detected_moves}
+        self.assertEqual(by_dir[MoveDirection.SOURCE_MOVED].from_path, "src_orig/a.mp4")
+        self.assertEqual(by_dir[MoveDirection.SOURCE_MOVED].to_path, "src_new/a_renamed.mp4")
+        self.assertEqual(by_dir[MoveDirection.DEST_MOVED].from_path, "dst_orig/b.mp4")
+        self.assertEqual(by_dir[MoveDirection.DEST_MOVED].to_path, "dst_reorg/b.mp4")
+
+        moves1 = [(a.src_path, a.dst_path) for a in p1.actions if a.op == ActionOp.MOVE]
+        copies1 = [a for a in p1.actions if a.op == ActionOp.COPY]
+        skips1 = [a for a in p1.actions if a.op == ActionOp.SKIP]
+        # Only Source-moved file is moved; Dest-moved file & KEEP_DEST_ONLY conflict emit 0 copies and 0 moves!
+        self.assertEqual(moves1, [("src_orig/a.mp4", "src_new/a_renamed.mp4")])
+        self.assertEqual(copies1, [])
+        self.assertEqual(len(skips1), 2)
+
+        # 2. Override Source-moved to "do_nothing", Dest-moved to "move", conflict to "replace"
+        cfg2 = SyncConfig(
+            mode=SyncMode.TRANSFER,
+            source_moved_policy=SourceMovedPolicy.ASK,
+            dest_moved_policy=DestMovedPolicy.ASK,
+            both_modified_policy=BothModifiedPolicy.ASK,
+            action_overrides={
+                "src_new/a_renamed.mp4": "do_nothing",
+                "dst_orig/b.mp4": "move",
+                "conf.txt": "replace",
+            },
+        )
+        _, p2 = SyncEngine().plan(ma, mb, cfg2, baseline)
+        self.assertEqual(
+            [(a.src_path, a.dst_path) for a in p2.actions if a.op == ActionOp.MOVE],
+            [("dst_reorg/b.mp4", "dst_orig/b.mp4")],
+        )
+        self.assertEqual(
+            [(a.src_path, a.dst_path) for a in p2.actions if a.op == ActionOp.COPY],
+            [("conf.txt", "conf.txt")],
+        )
+        self.assertEqual([a for a in p2.actions if a.op == ActionOp.MANUAL_REVIEW], [])
 
 
 class TestLocalAdapterIntegration(unittest.TestCase):

@@ -535,6 +535,160 @@ class Cell1ResyncTests(unittest.TestCase):
                 self.assertIs(mod, mod2)
                 self.assertEqual(m_open.call_count, 1)
 
+    def test_dest_moved_report_do_nothing_and_source_moved_edit_action_without_recrawl(self) -> None:
+        ids = self._setup_completed_job()
+        dmap_before = self._dest_map()
+
+        # 1) Move keep.bin inside DESTINATION (keep.bin -> DestArchive/keep_moved.bin), keep on Source!
+        d_arch = FakeResyncDrive.add("DestArchive", "DST", mime="application/vnd.google-apps.folder")
+        dst_keep_id = dmap_before["keep.bin"]["id"]
+        FakeResyncDrive.store[dst_keep_id]["parents"] = [d_arch]
+        FakeResyncDrive.store[dst_keep_id]["name"] = "keep_moved.bin"
+
+        # 2) Move Sub/clip.mp4 inside SOURCE (Sub/clip.mp4 -> NewSrc/clip_v2.mp4)
+        s_new = FakeResyncDrive.add("NewSrc", "SRC", mime="application/vnd.google-apps.folder")
+        FakeResyncDrive.store[ids["to_move"]]["parents"] = [s_new]
+        FakeResyncDrive.store[ids["to_move"]]["name"] = "clip_v2.mp4"
+
+        # Run Analyze Changes with defaults:
+        #   - Resync_Dest_Moved_Files = "Report moved file in destination and do nothing"
+        #   - Resync_Source_Moved_Files = "Move in destination to match source"
+        _, out_an = self._run("Analyze Changes")
+        self.assertIn("source_moved=1, dest_moved=1", out_an)
+        self.assertIn("[Moved in Destination] keep.bin -> DestArchive/keep_moved.bin", out_an)
+        self.assertIn("[Moved in Source] Sub/clip.mp4 -> NewSrc/clip_v2.mp4", out_an)
+
+        # Now user EDITS Resync_Source_Moved_Files to "Report moved file in source and do nothing"
+        # and runs Resync Changes -> should re-plan from saved sync_state WITHOUT re-crawling Source,
+        # and perform ZERO moves and ZERO copies for both files!
+        FakeResyncDrive.list_folder_calls.clear()
+        _, out_rs = self._run(
+            "Resync Changes",
+            extra={
+                'Resync_Source_Moved_Files = "Move in destination to match source"': 'Resync_Source_Moved_Files = "Report moved file in source and do nothing"',
+            },
+        )
+        self.assertEqual(FakeResyncDrive.list_folder_calls, [])
+        self.assertIn("re-building plan from saved sync_state without re-crawling", out_rs)
+        self.assertEqual(FakeResyncDrive.copy_calls, [])
+        self.assertEqual(FakeResyncDrive.move_calls, [])
+        dmap_after = self._dest_map()
+        # Both files stayed untouched at their existing Destination locations!
+        self.assertIn("DestArchive/keep_moved.bin", dmap_after)
+        self.assertNotIn("keep.bin", dmap_after)
+        self.assertIn("Sub/clip.mp4", dmap_after)
+        self.assertNotIn("NewSrc/clip_v2.mp4", dmap_after)
+
+    def test_ask_every_time_widget_and_save_changes_pdf_toggle(self) -> None:
+        import importlib.util
+
+        ids = self._setup_completed_job()
+        dmap_before = self._dest_map()
+
+        # Conflict on both.txt + Source move on Sub/clip.mp4
+        FakeResyncDrive.store[ids["conflict"]]["md5Checksum"] = "md5_src_c2"
+        FakeResyncDrive.store[dmap_before["both.txt"]["id"]]["md5Checksum"] = "md5_dst_c2"
+        s_new = FakeResyncDrive.add("MovedDir", "SRC", mime="application/vnd.google-apps.folder")
+        FakeResyncDrive.store[ids["to_move"]]["parents"] = [s_new]
+        FakeResyncDrive.store[ids["to_move"]]["name"] = "moved_clip.mp4"
+
+        has_pdf_libs = all(
+            importlib.util.find_spec(m) for m in ("reportlab", "arabic_reshaper", "bidi")
+        )
+
+        # Hook interactive widget prompt to simulate user selecting per-file actions + English PDF
+        asked_capture = []
+        pdf_builds = []
+
+        hook_code = """
+_orig_build_changes_pdf = _xfm_build_changes_pdf
+def _hooked_build_changes_pdf(job, sync_payload, language="English", out_path="", json_path="", limit=200, fonts=None):
+    _TEST_PDF_BUILDS.append({"language": language, "out_path": out_path})
+    if _TEST_HAS_PDF_LIBS:
+        return _orig_build_changes_pdf(job, sync_payload, language=language, out_path=out_path, json_path=json_path, limit=limit, fonts=fonts)
+    with open(out_path, "wb") as _pf:
+        _pf.write(b"%PDF-changes-fake")
+    return out_path
+_xfm_build_changes_pdf = _hooked_build_changes_pdf
+
+def _hooked_ask_decisions(ask_items, save_pdf, submit_label, on_submit):
+    _TEST_ASKED.append((ask_items, save_pdf, submit_label))
+    # Choose 'keep_dest_only' for both.txt and 'move' for MovedDir/moved_clip.mp4, and default 'English' PDF!
+    on_submit({"both.txt": "keep_dest_only", "MovedDir/moved_clip.mp4": "move"}, "English")
+    return "widget_ok"
+_xfm_ask_resync_decisions = _hooked_ask_decisions
+"""
+        self.ns["_TEST_ASKED"] = asked_capture
+        self.ns["_TEST_PDF_BUILDS"] = pdf_builds
+        self.ns["_TEST_HAS_PDF_LIBS"] = has_pdf_libs
+        try:
+            _, out = self._run(
+                "Analyze and Resync",
+                extra={
+                    'Resync_Both_Modified = "Keep both (rename destination, copy source)"': 'Resync_Both_Modified = "Ask every time"',
+                    'Resync_Source_Moved_Files = "Move in destination to match source"': 'Resync_Source_Moved_Files = "Ask every time"',
+                    "Save_Changes_PDF = False": "Save_Changes_PDF = True",
+                    'if Operation == "Plan":': hook_code + '\nif Operation == "Plan":',
+                },
+            )
+        finally:
+            self.ns.pop("_TEST_ASKED", None)
+            self.ns.pop("_TEST_PDF_BUILDS", None)
+            self.ns.pop("_TEST_HAS_PDF_LIBS", None)
+
+        # Widget received both items + Save_Changes_PDF=True
+        self.assertEqual(len(asked_capture), 1)
+        items_asked, save_pdf_flag, btn_lbl = asked_capture[0]
+        self.assertTrue(save_pdf_flag)
+        self.assertEqual(btn_lbl, "Apply Choices & Resync")
+        self.assertEqual({it["key"] for it in items_asked}, {"both.txt", "MovedDir/moved_clip.mp4"})
+
+        # Verify user's per-file choices were executed!
+        dmap_after = self._dest_map()
+        # 'keep_dest_only' kept Destination's md5_dst_c2 without renaming or overwriting!
+        self.assertEqual(dmap_after["both.txt"]["md5Checksum"], "md5_dst_c2")
+        self.assertEqual([k for k in dmap_after if "both.conflict" in k], [])
+        # 'move' moved Sub/clip.mp4 -> MovedDir/moved_clip.mp4 server-side!
+        self.assertIn("MovedDir/moved_clip.mp4", dmap_after)
+        self.assertNotIn("Sub/clip.mp4", dmap_after)
+
+        # Verify Changes PDF was created in English, uploaded to .xfilemanager, and download link printed!
+        self.assertEqual(len(pdf_builds), 1)
+        self.assertEqual(pdf_builds[0]["language"], "English")
+        pdf_out = pdf_builds[0]["out_path"]
+        self.assertTrue(pdf_out.endswith("_en.pdf"))
+        self.assertTrue(os.path.isfile(pdf_out))
+        with open(pdf_out, "rb") as pf:
+            self.assertEqual(pf.read(5), b"%PDF-")
+        self.assertIn("Download Changes PDF Report", out)
+        hidden = self._hidden_files()
+        self.assertIn(os.path.basename(pdf_out), hidden)
+        self.assertEqual(hidden[os.path.basename(pdf_out)]["mimeType"], "application/pdf")
+
+    def test_changes_pdf_bilingual_strings_and_default_english_headless(self) -> None:
+        self._setup_completed_job()
+        FakeResyncDrive.add("added_for_pdf.bin", "SRC", size=123, md5="m_pdf_add")
+        hook_code = """
+def _fake_en_pdf(job, sp, language="English", out_path="", json_path="", limit=200, fonts=None):
+    with open(out_path, "wb") as _f:
+        _f.write(b"%PDF-en")
+    return out_path
+_xfm_build_changes_pdf = _fake_en_pdf
+"""
+        ns, out = self._run(
+            "Analyze Changes",
+            extra={
+                "Save_Changes_PDF = False": "Save_Changes_PDF = True",
+                'if Operation == "Plan":': hook_code + '\nif Operation == "Plan":',
+            },
+        )
+        for k, pair in ns["_XFM_CHANGES_PDF_STRINGS"].items():
+            self.assertEqual(len(pair), 2, k)
+            self.assertTrue(all(pair), k)
+        # Headless fallback defaults to English (_en.pdf)
+        self.assertIn("_en.pdf", out)
+        self.assertIn("Download Changes PDF Report", out)
+
 
 if __name__ == "__main__":
     unittest.main()

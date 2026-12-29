@@ -64,6 +64,32 @@ class MovePolicy(str, Enum):
     DISABLED = "disabled"
 
 
+class MoveDirection(str, Enum):
+    """Which side moved an identical file relative to BaselineState."""
+
+    SOURCE_MOVED = "source_moved"
+    DEST_MOVED = "dest_moved"
+    CROSS_LOCATION = "cross_location"
+
+
+class SourceMovedPolicy(str, Enum):
+    """Action when a file was moved to a new location on Origin/Source."""
+
+    MOVE_ON_TARGET = "move_on_target"
+    REPORT_AND_DO_NOTHING = "report_and_do_nothing"
+    COPY_TO_NEW_KEEP_OLD = "copy_to_new_keep_old"
+    ASK = "ask"
+
+
+class DestMovedPolicy(str, Enum):
+    """Action when a file was moved on Target/Destination while Origin kept its path."""
+
+    REPORT_AND_DO_NOTHING = "report_and_do_nothing"
+    MOVE_BACK_TO_MATCH_ORIGIN = "move_back_to_match_origin"
+    COPY_ORIGIN_KEEP_MOVED = "copy_origin_keep_moved"
+    ASK = "ask"
+
+
 class OriginOnlyModifiedPolicy(str, Enum):
     """Policy when Origin changed since baseline while Target stayed unchanged."""
 
@@ -71,6 +97,7 @@ class OriginOnlyModifiedPolicy(str, Enum):
     NEWER_ONLY = "newer_only"
     KEEP_BOTH_RENAME_B = "keep_both_rename_b"
     SKIP_AND_FLAG = "skip_and_flag"
+    ASK = "ask"
 
 
 class DestOnlyModifiedPolicy(str, Enum):
@@ -82,6 +109,7 @@ class DestOnlyModifiedPolicy(str, Enum):
     KEEP_BOTH_RENAME_ORIGIN = "keep_both_rename_origin"
     KEEP_B_UNTOUCHED = "keep_b_untouched"
     SKIP_AND_FLAG = "skip_and_flag"
+    ASK = "ask"
 
 
 class BothModifiedPolicy(str, Enum):
@@ -90,9 +118,11 @@ class BothModifiedPolicy(str, Enum):
     OVERWRITE_B_WITH_ORIGIN = "overwrite_b_with_origin"
     KEEP_BOTH_RENAME_B = "keep_both_rename_b"
     KEEP_BOTH_RENAME_ORIGIN = "keep_both_rename_origin"
+    KEEP_DEST_ONLY = "keep_dest_only"
     PREFER_NEWER = "prefer_newer"
     PREFER_LARGER = "prefer_larger"
     SKIP_AND_FLAG = "skip_and_flag"
+    ASK = "ask"
 
 
 class InitialCollisionPolicy(str, Enum):
@@ -101,10 +131,12 @@ class InitialCollisionPolicy(str, Enum):
     OVERWRITE_B_WITH_ORIGIN = "overwrite_b_with_origin"
     KEEP_BOTH_RENAME_B = "keep_both_rename_b"
     KEEP_BOTH_RENAME_ORIGIN = "keep_both_rename_origin"
+    KEEP_DEST_ONLY = "keep_dest_only"
     PREFER_NEWER = "prefer_newer"
     PREFER_LARGER = "prefer_larger"
     NEVER_OVERWRITE = "never_overwrite"
     SKIP_AND_FLAG = "skip_and_flag"
+    ASK = "ask"
 
 
 class TwoWayDeletePolicy(str, Enum):
@@ -505,6 +537,9 @@ class SyncConfig:
     enable_analysis: bool = True
     track_moves: bool = True
     move_policy: MovePolicy = MovePolicy.MATCH_ORIGIN
+    source_moved_policy: Optional[SourceMovedPolicy] = None
+    dest_moved_policy: Optional[DestMovedPolicy] = None
+    action_overrides: dict[str, str] = field(default_factory=dict)
     same_path_compare: SamePathCompareMode = SamePathCompareMode.CHECKSUM
     mtime_tolerance_sec: float = 2.0
     sync_mtime_when_identical: bool = False
@@ -548,6 +583,19 @@ class SyncConfig:
         if self.origin_side not in ("A", "B"):
             raise ValueError(f"origin_side must be 'A' or 'B', got {self.origin_side!r}")
         self.move_policy = _enum_from_value(MovePolicy, self.move_policy)
+        if self.source_moved_policy is not None:
+            self.source_moved_policy = _enum_from_value(
+                SourceMovedPolicy, self.source_moved_policy
+            )
+        if self.dest_moved_policy is not None:
+            self.dest_moved_policy = _enum_from_value(
+                DestMovedPolicy, self.dest_moved_policy
+            )
+        self.action_overrides = {
+            normalize_rel_path(k): str(v).strip().lower()
+            for k, v in (self.action_overrides or {}).items()
+            if str(k).strip() and str(v).strip()
+        }
         self.same_path_compare = _enum_from_value(
             SamePathCompareMode, self.same_path_compare
         )
@@ -594,6 +642,22 @@ class SyncConfig:
         )
 
     @property
+    def effective_source_moved_policy(self) -> SourceMovedPolicy:
+        if self.source_moved_policy is not None:
+            return self.source_moved_policy
+        if self.move_policy == MovePolicy.REPORT_ONLY:
+            return SourceMovedPolicy.COPY_TO_NEW_KEEP_OLD
+        return SourceMovedPolicy.MOVE_ON_TARGET
+
+    @property
+    def effective_dest_moved_policy(self) -> DestMovedPolicy:
+        if self.dest_moved_policy is not None:
+            return self.dest_moved_policy
+        if self.move_policy == MovePolicy.REPORT_ONLY:
+            return DestMovedPolicy.COPY_ORIGIN_KEEP_MOVED
+        return DestMovedPolicy.MOVE_BACK_TO_MATCH_ORIGIN
+
+    @property
     def effective_dest_only_modified_policy(self) -> DestOnlyModifiedPolicy:
         if self.dest_only_modified_policy is not None:
             return self.dest_only_modified_policy
@@ -615,6 +679,17 @@ class SyncConfig:
             "enable_analysis": self.enable_analysis,
             "track_moves": self.track_moves,
             "move_policy": self.move_policy.value,
+            "source_moved_policy": (
+                self.source_moved_policy.value
+                if self.source_moved_policy is not None
+                else None
+            ),
+            "dest_moved_policy": (
+                self.dest_moved_policy.value
+                if self.dest_moved_policy is not None
+                else None
+            ),
+            "action_overrides": dict(self.action_overrides),
             "same_path_compare": self.same_path_compare.value,
             "mtime_tolerance_sec": self.mtime_tolerance_sec,
             "sync_mtime_when_identical": self.sync_mtime_when_identical,
@@ -673,6 +748,30 @@ class HashRequest:
             "needed_a": list(self.needed_a),
             "needed_b": list(self.needed_b),
             "reason_counts": dict(self.reason_counts),
+        }
+
+
+@dataclass(slots=True)
+class DetectedMove:
+    """Direction-classified cross-location identical-file match."""
+
+    direction: MoveDirection
+    origin_path: str
+    target_path: str
+    from_path: str
+    to_path: str
+    size: int
+    checksum: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "direction": self.direction.value,
+            "origin_path": self.origin_path,
+            "target_path": self.target_path,
+            "from_path": self.from_path,
+            "to_path": self.to_path,
+            "size": self.size,
+            "checksum": self.checksum,
         }
 
 
@@ -757,6 +856,7 @@ class AnalysisReport:
     identical_in_place: list[str] = field(default_factory=list)
     mtime_only_diff: list[str] = field(default_factory=list)
     cross_location_clusters: list[IdenticalCluster] = field(default_factory=list)
+    detected_moves: list[DetectedMove] = field(default_factory=list)
     internal_duplicates_origin: list[list[str]] = field(default_factory=list)
     internal_duplicates_target: list[list[str]] = field(default_factory=list)
     modified_same_path: list[ModifiedEntry] = field(default_factory=list)
@@ -773,6 +873,7 @@ class AnalysisReport:
             "identical_in_place": list(self.identical_in_place),
             "mtime_only_diff": list(self.mtime_only_diff),
             "cross_location_clusters": [c.to_dict() for c in self.cross_location_clusters],
+            "detected_moves": [m.to_dict() for m in self.detected_moves],
             "internal_duplicates_origin": [list(g) for g in self.internal_duplicates_origin],
             "internal_duplicates_target": [list(g) for g in self.internal_duplicates_target],
             "modified_same_path": [m.to_dict() for m in self.modified_same_path],
@@ -944,10 +1045,15 @@ def _path_affinity_score(
       4. Deterministic lexicographic tie-breaker (inverted via final sort)
     """
     same_baseline_id = 0
-    base = baseline_by_path.get(origin_rec.rel_path)
-    if base is not None and target_rec.file_id:
-        expected_target_id = base.file_id_b if origin_side == "A" else base.file_id_a
+    base_o = baseline_by_path.get(origin_rec.rel_path)
+    if base_o is not None and target_rec.file_id:
+        expected_target_id = base_o.file_id_b if origin_side == "A" else base_o.file_id_a
         if expected_target_id and expected_target_id == target_rec.file_id:
+            same_baseline_id = 1
+    base_t = baseline_by_path.get(target_rec.rel_path)
+    if not same_baseline_id and base_t is not None and origin_rec.file_id:
+        expected_origin_id = base_t.file_id_a if origin_side == "A" else base_t.file_id_b
+        if expected_origin_id and expected_origin_id == origin_rec.file_id:
             same_baseline_id = 1
 
     name_t = target_rec.rel_path.rsplit("/", 1)[-1]
@@ -1695,10 +1801,19 @@ class SyncSession:
                 )
 
         cross_clusters: list[IdenticalCluster] = []
+        detected_moves: list[DetectedMove] = []
         internal_dups_origin: list[list[str]] = []
         internal_dups_target: list[list[str]] = []
         estimated_bytes_saved = 0
         total_suggested_moves = 0
+        source_moved_cnt = 0
+        dest_moved_cnt = 0
+
+        def _base_matches_rec(base_ent: BaselineEntry, rec: FileRecord, side: str) -> bool:
+            if base_ent.checksum and rec.checksum and base_ent.checksum == rec.checksum:
+                return True
+            exp_id = base_ent.file_id_a if side == "A" else base_ent.file_id_b
+            return bool(exp_id and rec.file_id and exp_id == rec.file_id)
 
         if self.config.effective_analysis_enabled:
             # Group all non-empty files with known checksums by (size, checksum)
@@ -1746,6 +1861,40 @@ class SyncSession:
                     o_unmatched, t_unmatched, baseline_map, self.origin_side
                 )
                 suggested = [(t_r.rel_path, o_r.rel_path) for t_r, o_r in pairs]
+                for t_r, o_r in pairs:
+                    t_path, o_path = t_r.rel_path, o_r.rel_path
+                    base_at_t = baseline_map.get(t_path)
+                    base_at_o = baseline_map.get(o_path)
+                    if (
+                        base_at_t is not None
+                        and t_path not in self._origin_files
+                        and _base_matches_rec(base_at_t, t_r, self.target_side)
+                    ):
+                        direction = MoveDirection.SOURCE_MOVED
+                        from_p, to_p = t_path, o_path
+                        source_moved_cnt += 1
+                    elif (
+                        base_at_o is not None
+                        and o_path not in self._target_files
+                        and _base_matches_rec(base_at_o, o_r, self.origin_side)
+                    ):
+                        direction = MoveDirection.DEST_MOVED
+                        from_p, to_p = o_path, t_path
+                        dest_moved_cnt += 1
+                    else:
+                        direction = MoveDirection.CROSS_LOCATION
+                        from_p, to_p = t_path, o_path
+                    detected_moves.append(
+                        DetectedMove(
+                            direction=direction,
+                            origin_path=o_path,
+                            target_path=t_path,
+                            from_path=from_p,
+                            to_path=to_p,
+                            size=size,
+                            checksum=digest,
+                        )
+                    )
                 if suggested or (o_unmatched and t_unmatched):
                     total_suggested_moves += len(suggested)
                     estimated_bytes_saved += len(suggested) * size
@@ -1760,6 +1909,8 @@ class SyncSession:
                         )
                     )
 
+        detected_moves.sort(key=lambda m: (m.direction.value, m.origin_path, m.target_path))
+
         stats = {
             "origin_files": len(self._origin_files),
             "target_files": len(self._target_files),
@@ -1769,6 +1920,8 @@ class SyncSession:
             "mtime_only_diff": len(mtime_only_diff),
             "cross_location_clusters": len(cross_clusters),
             "suggested_moves": total_suggested_moves,
+            "source_moved": source_moved_cnt,
+            "dest_moved": dest_moved_cnt,
             "estimated_bytes_saved_by_moves": estimated_bytes_saved,
             "modified_same_path": len(modified_same_path),
             "only_on_origin": len(only_o),
@@ -1783,6 +1936,7 @@ class SyncSession:
             identical_in_place=identical_in_place,
             mtime_only_diff=mtime_only_diff,
             cross_location_clusters=cross_clusters,
+            detected_moves=detected_moves,
             internal_duplicates_origin=internal_dups_origin,
             internal_duplicates_target=internal_dups_target,
             modified_same_path=modified_same_path,
@@ -1967,21 +2121,22 @@ class SyncSession:
             )
 
         # ---- 2. Determine Planned Cross-Location Moves on Target ----
-        # Map: origin_dst_path -> target_src_path, and set of target paths consumed by moves
-        move_dst_to_src: dict[str, str] = {}
+        # Map: origin_dst_path -> (target_src_path, direction_str)
+        move_dst_to_src: dict[str, tuple[str, str]] = {}
+        move_skip_origin_paths: set[str] = set()
         move_src_consumed: set[str] = set()
 
-        can_execute_moves = (
-            cfg.effective_move_tracking
-            and cfg.move_policy == MovePolicy.MATCH_ORIGIN
-            and self.target_manifest.supports_move
-        )
+        can_track_moves = cfg.effective_move_tracking
+        can_execute_moves = can_track_moves and self.target_manifest.supports_move
 
         # Helper: check whether a same-path modified file on Target would strictly be
         # overwritten with Origin A (making it safe to fulfill via MOVE / in-place swap!).
         mod_by_path = {m.rel_path: m for m in analysis.modified_same_path}
 
         def _would_overwrite_target_with_origin(rel_path: str) -> bool:
+            ov = cfg.action_overrides.get(rel_path)
+            if ov:
+                return ov in ("replace", "keep_source_only", "overwrite_b_with_origin", "overwrite_b")
             mod = mod_by_path.get(rel_path)
             if mod is None:
                 return False
@@ -2002,19 +2157,112 @@ class SyncSession:
                 )
             return False
 
-        if can_execute_moves:
+        def _resolve_move_decision(dm: DetectedMove) -> str:
+            ov = cfg.action_overrides.get(dm.origin_path)
+            if ov in ("move", "move_on_target", "move_back_to_match_origin"):
+                return "move"
+            if ov in ("do_nothing", "report_and_do_nothing", "skip"):
+                return "do_nothing"
+            if ov in ("copy", "copy_to_new_keep_old", "copy_origin_keep_moved"):
+                return "copy"
+            if dm.direction == MoveDirection.DEST_MOVED:
+                d_pol = cfg.effective_dest_moved_policy
+                if d_pol == DestMovedPolicy.REPORT_AND_DO_NOTHING:
+                    return "do_nothing"
+                if d_pol == DestMovedPolicy.MOVE_BACK_TO_MATCH_ORIGIN:
+                    return "move"
+                if d_pol == DestMovedPolicy.COPY_ORIGIN_KEEP_MOVED:
+                    return "copy"
+                return "ask"
+            s_pol = cfg.effective_source_moved_policy
+            if s_pol == SourceMovedPolicy.MOVE_ON_TARGET:
+                return "move"
+            if s_pol == SourceMovedPolicy.REPORT_AND_DO_NOTHING:
+                return "do_nothing"
+            if s_pol == SourceMovedPolicy.COPY_TO_NEW_KEEP_OLD:
+                return "copy"
+            return "ask"
+
+        # Backwards-compat fallback if analysis.detected_moves wasn't populated (e.g. external caller)
+        move_candidates: list[DetectedMove] = list(analysis.detected_moves)
+        if not move_candidates and analysis.cross_location_clusters:
             for cluster in analysis.cross_location_clusters:
                 for t_src, o_dst in cluster.suggested_moves:
-                    if o_dst not in self._origin_files or t_src not in self._target_files:
-                        continue
-                    # Destination is eligible if missing on Target OR if Target's existing
-                    # file at o_dst would be strictly overwritten by Origin anyway.
+                    move_candidates.append(
+                        DetectedMove(
+                            direction=MoveDirection.CROSS_LOCATION,
+                            origin_path=o_dst,
+                            target_path=t_src,
+                            from_path=t_src,
+                            to_path=o_dst,
+                            size=cluster.size,
+                            checksum=cluster.checksum,
+                        )
+                    )
+
+        if can_track_moves:
+            for dm in move_candidates:
+                o_dst, t_src = dm.origin_path, dm.target_path
+                if o_dst not in self._origin_files or t_src not in self._target_files:
+                    continue
+                decision = _resolve_move_decision(dm)
+                meta = {
+                    "move_direction": dm.direction.value,
+                    "from_path": dm.from_path,
+                    "to_path": dm.to_path,
+                    "origin_path": o_dst,
+                    "target_path": t_src,
+                }
+                if decision == "do_nothing":
+                    move_skip_origin_paths.add(o_dst)
+                    move_src_consumed.add(t_src)
+                    lbl = (
+                        f"Moved in destination ({dm.from_path} -> {dm.to_path}); reported only, no action"
+                        if dm.direction == MoveDirection.DEST_MOVED
+                        else f"Moved in source ({dm.from_path} -> {dm.to_path}); reported only, no action"
+                    )
+                    non_exec_actions.append(
+                        SyncAction(
+                            action_id=_next_id(),
+                            seq=0,
+                            op=ActionOp.SKIP,
+                            side=self.target_side,
+                            src_path=t_src,
+                            dst_path=o_dst,
+                            size=dm.size,
+                            checksum=dm.checksum,
+                            reason=lbl,
+                            metadata={**meta, "reported_move": True},
+                        )
+                    )
+                elif decision == "ask":
+                    move_skip_origin_paths.add(o_dst)
+                    move_src_consumed.add(t_src)
+                    non_exec_actions.append(
+                        SyncAction(
+                            action_id=_next_id(),
+                            seq=0,
+                            op=ActionOp.MANUAL_REVIEW,
+                            side=self.target_side,
+                            source_side=self.origin_side,
+                            src_path=t_src,
+                            dst_path=o_dst,
+                            size=dm.size,
+                            checksum=dm.checksum,
+                            reason=f"Awaiting user choice for {dm.direction.value} ({dm.from_path} -> {dm.to_path})",
+                            metadata={**meta, "awaiting_user_choice": True},
+                        )
+                    )
+                elif decision == "copy":
+                    # Leave Target's existing copy untouched when keep-old/keep-moved is chosen;
+                    # only protect t_src from deletion when not in strict MIRROR with legacy REPORT_ONLY.
+                    if cfg.move_policy != MovePolicy.REPORT_ONLY:
+                        move_src_consumed.add(t_src)
+                elif decision == "move" and can_execute_moves:
                     dst_ok = (o_dst not in self._target_files) or _would_overwrite_target_with_origin(o_dst)
-                    # Source is eligible if it is Target-only OR if it is also being
-                    # overwritten by Origin (e.g. direct swap alpha <-> beta!).
                     src_ok = (t_src not in self._origin_files) or _would_overwrite_target_with_origin(t_src)
                     if dst_ok and src_ok:
-                        move_dst_to_src[o_dst] = t_src
+                        move_dst_to_src[o_dst] = (t_src, dm.direction.value)
                         move_src_consumed.add(t_src)
 
         # ---- 3. Handle Case-Only Renames for Identical In-Place Files ----
@@ -2059,7 +2307,7 @@ class SyncSession:
             # If this overwrite is already fulfilled by a MOVE (e.g. direct swap alpha <-> beta
             # or relocating an orphan identical twin onto an overwritten slot), emit MOVE!
             if op in move_dst_to_src:
-                t_src = move_dst_to_src[op]
+                t_src, _mdir = move_dst_to_src[op]
                 src_t_rec = self._target_files[t_src]
                 if (
                     tp not in move_src_consumed
@@ -2098,12 +2346,19 @@ class SyncSession:
 
         # ---- 6. Handle Origin-Only Files (Missing on Target) ----
         for op in only_o:
+            if op in move_skip_origin_paths:
+                continue
             o_rec = self._origin_files[op]
 
             # Check if fulfilled by a cross-location MOVE on Target
             if op in move_dst_to_src:
-                t_src = move_dst_to_src[op]
+                t_src, mdir = move_dst_to_src[op]
                 t_rec = self._target_files[t_src]
+                move_reason = (
+                    f"Move destination file back to match origin ({t_src} -> {op})"
+                    if mdir == MoveDirection.DEST_MOVED.value
+                    else f"Move identical file on {self.target_side} to match origin ({t_src} -> {op})"
+                )
                 raw_moves_target.append(
                     (
                         t_src,
@@ -2111,7 +2366,7 @@ class SyncSession:
                         t_rec.size,
                         t_rec.checksum,
                         o_rec.mtime,
-                        f"Move identical file on {self.target_side} to match origin",
+                        move_reason,
                     )
                 )
                 continue
@@ -2564,10 +2819,106 @@ class SyncSession:
                         overwriting_rec=t_rec,
                     )
 
+        # ---- Check per-file action_overrides first ----
+        override = cfg.action_overrides.get(op)
+        if override:
+            ren_pat = (
+                cfg.b_edited_name_pattern
+                if cls == EditClassification.B_ONLY_MODIFIED
+                else cfg.conflict_name_pattern
+            )
+            if override in ("rename_dest", "rename", "keep_both_rename_b", "keep_both"):
+                _rename_target_and_copy_origin(ren_pat, f"user override ({cls.value})")
+                return
+            if override in ("rename_source", "keep_both_rename_origin"):
+                _keep_target_and_copy_origin_renamed(cfg.conflict_name_pattern, f"user override ({cls.value})")
+                return
+            if override in ("replace", "keep_source_only", "overwrite_b_with_origin", "overwrite_b"):
+                queue_copy(
+                    self.origin_side,
+                    self.target_side,
+                    o_rec,
+                    op,
+                    f"User override: overwrite {self.target_side} with origin ({cls.value})",
+                    overwriting_rec=t_rec,
+                )
+                return
+            if override in ("take_b_version",):
+                queue_copy(
+                    self.target_side,
+                    self.origin_side,
+                    t_rec,
+                    op,
+                    f"User override: write {self.target_side} version to origin ({cls.value})",
+                    overwriting_rec=o_rec,
+                )
+                return
+            if override in ("keep_dest_only", "do_nothing", "keep_b_untouched", "skip"):
+                if cfg.mode == SyncMode.TWO_WAY and override == "keep_dest_only":
+                    queue_copy(
+                        self.target_side,
+                        self.origin_side,
+                        t_rec,
+                        op,
+                        f"User override: keep {self.target_side} only -> copy to origin ({cls.value})",
+                        overwriting_rec=o_rec,
+                    )
+                else:
+                    non_exec_actions.append(
+                        SyncAction(
+                            action_id=next_id(),
+                            seq=0,
+                            op=ActionOp.SKIP,
+                            side=self.target_side,
+                            src_path=op,
+                            dst_path=tp,
+                            size=t_rec.size,
+                            checksum=t_rec.checksum,
+                            reason=f"User override: keep {self.target_side} untouched ({cls.value})",
+                        )
+                    )
+                return
+            if override in ("skip_and_flag", "manual_review"):
+                non_exec_actions.append(
+                    SyncAction(
+                        action_id=next_id(),
+                        seq=0,
+                        op=ActionOp.MANUAL_REVIEW,
+                        side=self.target_side,
+                        source_side=self.origin_side,
+                        src_path=op,
+                        dst_path=tp,
+                        size=o_rec.size,
+                        checksum=o_rec.checksum,
+                        reason=f"User override: manual review ({cls.value})",
+                    )
+                )
+                return
+
+        def _emit_awaiting_choice() -> None:
+            non_exec_actions.append(
+                SyncAction(
+                    action_id=next_id(),
+                    seq=0,
+                    op=ActionOp.MANUAL_REVIEW,
+                    side=self.target_side,
+                    source_side=self.origin_side,
+                    src_path=op,
+                    dst_path=tp,
+                    size=o_rec.size,
+                    checksum=o_rec.checksum,
+                    reason=f"Awaiting user choice for {cls.value} ({op})",
+                    metadata={"classification": cls.value, "awaiting_user_choice": True},
+                )
+            )
+
         # ---- Dispatch by 3-way classification ----
 
         if cls == EditClassification.A_ONLY_MODIFIED:
             pol = cfg.origin_only_modified_policy
+            if pol == OriginOnlyModifiedPolicy.ASK:
+                _emit_awaiting_choice()
+                return
             if pol == OriginOnlyModifiedPolicy.OVERWRITE_B:
                 queue_copy(
                     self.origin_side,
@@ -2628,6 +2979,9 @@ class SyncSession:
 
         if cls == EditClassification.B_ONLY_MODIFIED:
             pol = cfg.effective_dest_only_modified_policy
+            if pol == DestOnlyModifiedPolicy.ASK:
+                _emit_awaiting_choice()
+                return
             if pol == DestOnlyModifiedPolicy.OVERWRITE_B_WITH_ORIGIN:
                 queue_copy(
                     self.origin_side,
@@ -2688,6 +3042,9 @@ class SyncSession:
         if cls == EditClassification.BOTH_MODIFIED:
             pol = cfg.both_modified_policy
             allow_b_to_origin = cfg.mode == SyncMode.TWO_WAY
+            if pol == BothModifiedPolicy.ASK:
+                _emit_awaiting_choice()
+                return
             if pol == BothModifiedPolicy.OVERWRITE_B_WITH_ORIGIN:
                 queue_copy(
                     self.origin_side,
@@ -2705,6 +3062,30 @@ class SyncSession:
                 _keep_target_and_copy_origin_renamed(
                     cfg.conflict_name_pattern, "both sides modified conflict"
                 )
+            elif pol == BothModifiedPolicy.KEEP_DEST_ONLY:
+                if allow_b_to_origin:
+                    queue_copy(
+                        self.target_side,
+                        self.origin_side,
+                        t_rec,
+                        op,
+                        "Both sides modified conflict: keep target only -> copy to origin",
+                        overwriting_rec=o_rec,
+                    )
+                else:
+                    non_exec_actions.append(
+                        SyncAction(
+                            action_id=next_id(),
+                            seq=0,
+                            op=ActionOp.SKIP,
+                            side=self.target_side,
+                            src_path=op,
+                            dst_path=tp,
+                            size=t_rec.size,
+                            checksum=t_rec.checksum,
+                            reason="Both sides modified conflict: kept target only (do nothing)",
+                        )
+                    )
             elif pol == BothModifiedPolicy.PREFER_NEWER:
                 _pick_by_newer("Both sides modified conflict", allow_b_to_origin)
             elif pol == BothModifiedPolicy.PREFER_LARGER:
@@ -2729,6 +3110,9 @@ class SyncSession:
         # NO_BASELINE_DIFFERENT
         pol = cfg.initial_collision_policy
         allow_b_to_origin = cfg.mode == SyncMode.TWO_WAY
+        if pol == InitialCollisionPolicy.ASK:
+            _emit_awaiting_choice()
+            return
         if pol == InitialCollisionPolicy.OVERWRITE_B_WITH_ORIGIN:
             queue_copy(
                 self.origin_side,
@@ -2746,6 +3130,30 @@ class SyncSession:
             _keep_target_and_copy_origin_renamed(
                 cfg.conflict_name_pattern, "initial collision without baseline"
             )
+        elif pol == InitialCollisionPolicy.KEEP_DEST_ONLY:
+            if allow_b_to_origin:
+                queue_copy(
+                    self.target_side,
+                    self.origin_side,
+                    t_rec,
+                    op,
+                    "Initial collision: keep target only -> copy to origin",
+                    overwriting_rec=o_rec,
+                )
+            else:
+                non_exec_actions.append(
+                    SyncAction(
+                        action_id=next_id(),
+                        seq=0,
+                        op=ActionOp.SKIP,
+                        side=self.target_side,
+                        src_path=op,
+                        dst_path=tp,
+                        size=t_rec.size,
+                        checksum=t_rec.checksum,
+                        reason="Initial collision: kept target only (do nothing)",
+                    )
+                )
         elif pol == InitialCollisionPolicy.PREFER_NEWER:
             _pick_by_newer("Initial collision without baseline", allow_b_to_origin)
         elif pol == InitialCollisionPolicy.PREFER_LARGER:
