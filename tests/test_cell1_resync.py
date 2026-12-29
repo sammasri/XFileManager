@@ -660,7 +660,8 @@ _xfm_ask_resync_decisions = _hooked_ask_decisions
         self.assertTrue(os.path.isfile(pdf_out))
         with open(pdf_out, "rb") as pf:
             self.assertEqual(pf.read(5), b"%PDF-")
-        self.assertIn("Download Changes PDF Report", out)
+        self.assertIn("Download Comparison PDF Report", out)
+        self.assertIn("comparison_report_", os.path.basename(pdf_out))
         hidden = self._hidden_files()
         self.assertIn(os.path.basename(pdf_out), hidden)
         self.assertEqual(hidden[os.path.basename(pdf_out)]["mimeType"], "application/pdf")
@@ -687,7 +688,69 @@ _xfm_build_changes_pdf = _fake_en_pdf
             self.assertTrue(all(pair), k)
         # Headless fallback defaults to English (_en.pdf)
         self.assertIn("_en.pdf", out)
-        self.assertIn("Download Changes PDF Report", out)
+        self.assertIn("Download Comparison PDF Report", out)
+
+    def test_resolve_drive_endpoints_preserves_swm_inline_filters(self) -> None:
+        ns, _ = self._run("Status")
+        raw = "swm:d:sharedby<alice@example.com>:-<تقييم أول اسبوع من ديسمبر, أرشيف المنصة_البث التجريبي>"
+        ns["Destination"] = "/content/drive/Shareddrives/Monitoring"
+        fake = FakeResyncDrive()
+        fake.resolve_target_id = lambda p: "0AHJ8IB6awItrUk9PVA"
+        ns["_get_run_client"] = lambda creds=None: fake
+        src_out, dst_out, _ = ns["_resolve_drive_endpoints"](raw, "/content/drive/Shareddrives/Monitoring")
+        self.assertIn("sharedby<alice@example.com>", src_out)
+        self.assertIn("تقييم أول اسبوع من ديسمبر", src_out)
+        self.assertEqual(dst_out, "0AHJ8IB6awItrUk9PVA")
+
+    def test_non_matching_folders_compare_identical_items_and_reveal_parsed_input(self) -> None:
+        # Source has 2 folders [SrcA, SrcB]; Destination has 2 totally different folders [DstX, DstY].
+        s_root = FakeResyncDrive.add("SrcRoot", None, mime="application/vnd.google-apps.folder", fid="S_ROOT")
+        s_a = FakeResyncDrive.add("SrcA", s_root, mime="application/vnd.google-apps.folder")
+        s_b = FakeResyncDrive.add("SrcB", s_root, mime="application/vnd.google-apps.folder")
+        FakeResyncDrive.add("shared_doc.pdf", s_a, size=500, md5="m_identical_1")
+        FakeResyncDrive.add("only_src.bin", s_b, size=200, md5="m_only_s")
+
+        d_root = FakeResyncDrive.add("DstRoot", None, mime="application/vnd.google-apps.folder", fid="D_ROOT")
+        d_x = FakeResyncDrive.add("DstX", d_root, mime="application/vnd.google-apps.folder")
+        d_y = FakeResyncDrive.add("DstY", d_root, mime="application/vnd.google-apps.folder")
+        FakeResyncDrive.add("renamed_copy.pdf", d_x, size=500, md5="m_identical_1")
+        FakeResyncDrive.add("only_dst.bin", d_y, size=300, md5="m_only_d")
+
+        # Test via Analyze Changes with SourceDir -> Dest/ (where previously DstX/DstY were dropped!)
+        ns, out = self._run(
+            "Analyze Changes",
+            source="S_ROOT",
+            destination="D_ROOT",
+            extra={
+                'Transfer_Method = "SourceDir Content -> Dest/"': 'Transfer_Method = "SourceDir -> Dest/"',
+            },
+        )
+        self.assertIn("Comparison Report", out)
+        self.assertIn("No matching folder names", out)
+        self.assertIn("SrcRoot", out)
+        self.assertIn("DstX", out)
+        self.assertIn("DstY", out)
+        # Verify the identical file was discovered as a cross-location match!
+        self.assertIn("renamed_copy.pdf", out)
+        self.assertIn("shared_doc.pdf", out)
+        self.assertEqual(ns["_spayload"]["comparison_info"]["comparison_mode"], "identical_only_diff_paths")
+        self.assertTrue(ns["_spayload"]["comparison_info"]["scope_fallback_full_dest"])
+
+    def test_empty_source_reports_empty_source_not_completed(self) -> None:
+        FakeResyncDrive.add("EmptySrc", None, mime="application/vnd.google-apps.folder", fid="EMPTY_S")
+        FakeResyncDrive.add("SomeDst", None, mime="application/vnd.google-apps.folder", fid="SOME_D")
+        ns, out = self._run("Analyze Changes", source="EMPTY_S", destination="SOME_D")
+        self.assertEqual(ns["_spayload"]["status"], "EMPTY_SOURCE")
+        self.assertNotEqual(ns["_spayload"]["status"], "COMPLETED")
+        self.assertIn("No files or folders matched the parsed Source input/filters", out)
+        self.assertEqual(ns["_XFM_CHANGES_PDF_STRINGS"]["title"][0], "Comparison Report")
+
+    def test_cell0_install_pdf_requirements_flag_and_helper(self) -> None:
+        nb = json.loads(NB_PATH.read_text(encoding="utf-8"))
+        cell0 = "".join(nb["cells"][0]["source"])
+        self.assertIn("Install_PDF_Requirements = True", cell0)
+        self.assertIn("def xfm_install_pdf_requirements(", cell0)
+        self.assertIn("xfm_install_pdf_requirements()", cell0)
 
     def test_from_scratch_analysis_and_resync_all_three_unregistered_cases(self) -> None:
         # Case 1: Brand-new Source & Destination with NO prior transfer job at all!
