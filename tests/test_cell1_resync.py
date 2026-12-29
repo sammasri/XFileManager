@@ -689,6 +689,61 @@ _xfm_build_changes_pdf = _fake_en_pdf
         self.assertIn("_en.pdf", out)
         self.assertIn("Download Changes PDF Report", out)
 
+    def test_from_scratch_analysis_and_resync_all_three_unregistered_cases(self) -> None:
+        # Case 1: Brand-new Source & Destination with NO prior transfer job at all!
+        FakeResyncDrive.add("ScratchSrc", None, mime="application/vnd.google-apps.folder", fid="S_A")
+        FakeResyncDrive.add("ScratchDst", None, mime="application/vnd.google-apps.folder", fid="D_A")
+        FakeResyncDrive.add("same.bin", "S_A", size=100, md5="m_same")
+        FakeResyncDrive.add("same.bin", "D_A", size=100, md5="m_same")
+        FakeResyncDrive.add("added.bin", "S_A", size=200, md5="m_add")
+        FakeResyncDrive.add("collide.txt", "S_A", size=300, md5="m_col_src")
+        FakeResyncDrive.add("collide.txt", "D_A", size=350, md5="m_col_dst")
+        s_sub = FakeResyncDrive.add("Organized", "S_A", mime="application/vnd.google-apps.folder")
+        FakeResyncDrive.add("twin.mp4", s_sub, size=900, md5="m_twin")
+        FakeResyncDrive.add("old_twin.mp4", "D_A", size=900, md5="m_twin")
+
+        _, out1 = self._run("Analyze Changes", source="S_A", destination="D_A")
+        self.assertIn("running analysis from scratch", out1)
+        self.assertIn("Baseline: from_scratch", out1)
+
+        FakeResyncDrive.list_folder_calls.clear()
+        self._run("Resync Changes", source="S_A", destination="D_A")
+        self.assertEqual(FakeResyncDrive.list_folder_calls, [])
+        dmap1 = self._dest_map("D_A")
+        self.assertEqual(dmap1["same.bin"]["md5Checksum"], "m_same")
+        self.assertEqual(dmap1["added.bin"]["md5Checksum"], "m_add")
+        # Collision without baseline kept BOTH versions safely!
+        self.assertEqual(dmap1["collide.txt"]["md5Checksum"], "m_col_src")
+        self.assertEqual(len([k for k in dmap1 if k.startswith("collide.conflict-B-")]), 1)
+        # Cross-location identical twin moved into Organized/twin.mp4!
+        self.assertIn("Organized/twin.mp4", dmap1)
+        self.assertNotIn("old_twin.mp4", dmap1)
+
+        # Case 2 & Case 3: Establish a registered completed job (SRC -> DST) so it sits BOTH
+        # in local migration_state.json memory AND inside DST/.xfilemanager/job_state_*.json.gz!
+        self._setup_completed_job()
+        old_hidden = dict(self._hidden_files("DST"))
+        old_job_states = [n for n in old_hidden if n.startswith("job_state_")]
+        self.assertEqual(len(old_job_states), 1)
+
+        # Case 2: Memory has (SRC -> DST), user passes completely different (S_B -> D_B)
+        FakeResyncDrive.add("OtherSrc", None, mime="application/vnd.google-apps.folder", fid="S_B")
+        FakeResyncDrive.add("OtherDst", None, mime="application/vnd.google-apps.folder", fid="D_B")
+        FakeResyncDrive.add("fresh_b.txt", "S_B", size=42, md5="m_fb")
+        _, out2 = self._run("Analyze and Resync", source="S_B", destination="D_B")
+        self.assertIn("running analysis from scratch", out2)
+        self.assertEqual(self._dest_map("D_B")["fresh_b.txt"]["md5Checksum"], "m_fb")
+
+        # Case 3: Destination DST has transfer job data from SRC, but user passes NEW_SRC -> DST!
+        FakeResyncDrive.add("NewSourceForSameDest", None, mime="application/vnd.google-apps.folder", fid="NEW_SRC")
+        FakeResyncDrive.add("from_new_src.bin", "NEW_SRC", size=555, md5="m_new_src")
+        _, out3 = self._run("Analyze and Resync", source="NEW_SRC", destination="DST")
+        self.assertIn("running analysis from scratch", out3)
+        dmap_dst = self._dest_map("DST")
+        self.assertEqual(dmap_dst["from_new_src.bin"]["md5Checksum"], "m_new_src")
+        # Previous transfer job's job_state file in DST/.xfilemanager is still preserved intact!
+        self.assertIn(old_job_states[0], self._hidden_files("DST"))
+
 
 if __name__ == "__main__":
     unittest.main()
